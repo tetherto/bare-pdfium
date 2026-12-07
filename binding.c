@@ -72,6 +72,7 @@ static const int BARE_PDFIUM_MIN_IMAGE_PX = 8;
   V(DRAW_TEXT, "EDIT", "failed to create text") \
   V(DRAW_RECT, "EDIT", "failed to create rectangle") \
   V(DRAW_LINE, "EDIT", "failed to create line") \
+  V(DRAW_LINK, "EDIT", "failed to create link") \
   V(IMAGE, "IMAGE", "failed to load image") \
   V(MOVE, "EDIT", "failed to move pages") \
   V(FLATTEN, "EDIT", "failed to flatten page") \
@@ -1483,6 +1484,19 @@ bare_pdfium__utf16(js_env_t *env, js_value_t *value) {
   return str;
 }
 
+static char *
+bare_pdfium__utf8(js_env_t *env, js_value_t *value) {
+  int err;
+  size_t len;
+  err = js_get_value_string_utf8(env, value, NULL, 0, &len);
+  assert(err == 0);
+  char *str = malloc(len + 1);
+  err = js_get_value_string_utf8(env, value, (utf8_t *) str, len + 1, &len);
+  assert(err == 0);
+  str[len] = 0;
+  return str;
+}
+
 static bool
 bare_pdfium__utf16_equal(const utf16_t *a, const utf16_t *b) {
   while (*a && *a == *b)
@@ -2122,7 +2136,8 @@ typedef enum {
   BARE_PDFIUM_DRAW_TEXT,
   BARE_PDFIUM_DRAW_RECT,
   BARE_PDFIUM_DRAW_LINE,
-  BARE_PDFIUM_DRAW_IMAGE
+  BARE_PDFIUM_DRAW_IMAGE,
+  BARE_PDFIUM_DRAW_LINK
 } bare_pdfium_draw_kind_t;
 
 typedef struct {
@@ -2139,6 +2154,7 @@ typedef struct {
   uint32_t fill;
   uint32_t stroke;
   utf16_t *text;
+  char *uri;
   int32_t image;
 } bare_pdfium_draw_item_t;
 
@@ -2334,8 +2350,10 @@ bare_pdfium__free_edit(bare_pdfium_edit_job_t *job) {
   free(job->data);
   bare_pdfium__free_entries(job->entries, job->entry_count);
   bare_pdfium__free_widgets(job->widgets, job->widget_count);
-  for (size_t i = 0; i < job->item_count; i++)
+  for (size_t i = 0; i < job->item_count; i++) {
     free(job->items[i].text);
+    free(job->items[i].uri);
+  }
   free(job->items);
   free(job);
 }
@@ -2600,6 +2618,17 @@ bare_pdfium__draw_image(bare_pdfium_doc_t *handle, const bare_pdfium_draw_item_t
   return object;
 }
 
+static bool
+bare_pdfium__draw_link(FPDF_PAGE page, const bare_pdfium_draw_item_t *item) {
+  FPDF_ANNOTATION annot = FPDFPage_CreateAnnot(page, FPDF_ANNOT_LINK);
+  if (annot == NULL) return false;
+  FS_RECTF rect = {(float) item->x, (float) (item->y + item->height), (float) (item->x + item->width), (float) item->y};
+  bool ok = FPDFAnnot_SetRect(annot, &rect) && FPDFAnnot_SetBorder(annot, 0, 0, 0) && FPDFAnnot_SetURI(annot, item->uri);
+  FPDFPage_CloseAnnot(annot);
+  if (!ok) FPDFPage_RemoveAnnot(page, FPDFPage_GetAnnotCount(page) - 1);
+  return ok;
+}
+
 static const char *
 bare_pdfium__draw_work(bare_pdfium_edit_job_t *job) {
   bare_pdfium_doc_t *handle = job->handle;
@@ -2651,6 +2680,9 @@ bare_pdfium__draw_work(bare_pdfium_edit_job_t *job) {
       object = bare_pdfium__draw_image(handle, item);
       if (object == NULL) error = BARE_PDFIUM_E_IMAGE;
       break;
+    case BARE_PDFIUM_DRAW_LINK:
+      if (!bare_pdfium__draw_link(page, item)) error = BARE_PDFIUM_E_DRAW_LINK;
+      break;
     }
 
     if (object) FPDFPage_InsertObject(page, object);
@@ -2698,6 +2730,8 @@ bare_pdfium__draw_setup(js_env_t *env, js_value_t **argv, bare_pdfium_edit_job_t
       item->text = bare_pdfium__utf16(env, bare_pdfium__property(env, value, "text"));
     } else if (item->kind == BARE_PDFIUM_DRAW_IMAGE) {
       item->image = (int32_t) bare_pdfium__number(env, value, "image");
+    } else if (item->kind == BARE_PDFIUM_DRAW_LINK) {
+      item->uri = bare_pdfium__utf8(env, bare_pdfium__property(env, value, "uri"));
     }
   }
 
@@ -3729,6 +3763,7 @@ bare_pdfium_exports(js_env_t *env, js_value_t *exports) {
   V("DRAW_RECT", BARE_PDFIUM_DRAW_RECT)
   V("DRAW_LINE", BARE_PDFIUM_DRAW_LINE)
   V("DRAW_IMAGE", BARE_PDFIUM_DRAW_IMAGE)
+  V("DRAW_LINK", BARE_PDFIUM_DRAW_LINK)
   V("MATCH_CASE", FPDF_MATCHCASE)
   V("MATCH_WHOLE_WORD", FPDF_MATCHWHOLEWORD)
 #undef V

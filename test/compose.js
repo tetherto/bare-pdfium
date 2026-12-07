@@ -287,7 +287,16 @@ test('pageBox of an uncropped page is the whole page', (t) => {
 test('draw rejects bad items', (t) => {
   const doc = pdfium.create()
   doc.addPage()
-  t.exception.all(() => doc.draw(0, [{ type: 'circle' }]), /type of text, rect, line, image/)
+  t.exception.all(() => doc.draw(0, [{ type: 'circle' }]), /type of text, rect, line, image, link/)
+  t.exception.all(
+    () => doc.draw(0, [{ type: 'link', uri: '', x: 0, y: 0, width: 1, height: 1 }]),
+    /link uri must be a non-empty string/
+  )
+  t.exception.all(
+    () =>
+      doc.draw(0, [{ type: 'link', uri: 'https://a.example', x: 0, y: 0, width: 0, height: 1 }]),
+    /link width must be greater than 0/
+  )
   t.exception.all(
     () => doc.draw(0, [{ type: 'rect', x: 0, y: 0, width: 1 }]),
     /height must be a number/
@@ -633,6 +642,133 @@ test('compose moves a heading when the gap under it leaves room for one line', (
   )
   t.absent(pages[0].includes('Stranded?'), 'the heading is not left at the foot of the page')
   t.alike(pages[1], ['Stranded?', 'x1', 'x2', 'x3'])
+})
+
+function linksOf(pdf) {
+  const doc = pdfium.open(pdf)
+  const links = []
+  for (let page = 0; page < doc.pageCount(); page++) {
+    for (const link of doc.links(page)) links.push({ ...link, page })
+  }
+  doc.close()
+  return links
+}
+
+function around(link, rect) {
+  const inside = (x, y) =>
+    x >= link.x - 0.5 &&
+    x <= link.x + link.width + 0.5 &&
+    y >= link.y - 0.5 &&
+    y <= link.y + link.height + 0.5
+  return inside(rect.x + rect.width / 2, rect.y + rect.height / 2)
+}
+
+test('draw adds a link that opens its URI', (t) => {
+  const doc = pdfium.create()
+  doc.addPage({ width: 300, height: 200 })
+  doc.draw(0, [
+    { type: 'link', uri: 'https://example.com/a', x: 20, y: 30, width: 100, height: 14 }
+  ])
+  const [link] = linksOf(doc.save())
+  doc.close()
+  t.is(link.uri, 'https://example.com/a')
+  t.is(link.page, 0)
+  t.ok(Math.abs(link.x - 20) < 0.01 && Math.abs(link.y - 30) < 0.01)
+  t.ok(Math.abs(link.width - 100) < 0.01 && Math.abs(link.height - 14) < 0.01)
+})
+
+test('draw percent-encodes a link URI outside ASCII', (t) => {
+  const doc = pdfium.create()
+  doc.addPage()
+  doc.draw(0, [
+    { type: 'link', uri: 'https://exemplo.com.br/café 1', x: 0, y: 0, width: 10, height: 10 }
+  ])
+  t.is(linksOf(doc.save())[0].uri, 'https://exemplo.com.br/caf%C3%A9%201')
+  doc.close()
+})
+
+test('compose makes Markdown links clickable over their text', (t) => {
+  const pdf = pdfium.compose(
+    [
+      '# Report with [a **bold** link](https://example.com/h)',
+      '',
+      'See [the docs](https://example.com/a_(b)) and [mail](mailto:a@b.co).',
+      '',
+      '| Site | URL |',
+      '|---|---|',
+      '| A | [open](https://table.example) |'
+    ].join('\n')
+  )
+  const links = linksOf(pdf)
+  t.alike(
+    links.map((link) => link.uri),
+    ['https://example.com/h', 'https://example.com/a_(b)', 'mailto:a@b.co', 'https://table.example']
+  )
+  const doc = pdfium.open(pdf)
+  for (const [link, text] of links.map((link, i) => [
+    link,
+    ['a bold link', 'the docs', 'mail', 'open'][i]
+  ])) {
+    const [found] = doc.findText(0, text)
+    t.ok(
+      found.rects.every((rect) => around(link, rect)),
+      `${text} is inside its link`
+    )
+  }
+  doc.close()
+})
+
+test('compose links bare and angle-bracket URLs without their trailing punctuation', (t) => {
+  const pdf = pdfium.compose(
+    'Go to <https://angle.example/x?y=1>, or https://bare.example/path_(x)). Then https://end.example.'
+  )
+  t.alike(
+    linksOf(pdf).map((link) => link.uri),
+    ['https://angle.example/x?y=1', 'https://bare.example/path_(x)', 'https://end.example']
+  )
+  t.ok(texts(pdf)[0].includes('https://bare.example/path_(x)).'))
+})
+
+test('compose links only web and mail addresses', (t) => {
+  const pdf = pdfium.compose(
+    [
+      '[rel](./file.pdf) [js](javascript:alert(1)) [ftp](ftp://a.example)',
+      '![img](https://img.example/a.png) `https://code.example` xhttps://word.example',
+      '',
+      '```',
+      'https://fence.example',
+      '```'
+    ].join('\n')
+  )
+  t.alike(linksOf(pdf), [])
+  t.ok(texts(pdf)[0].includes('rel js ftp'))
+})
+
+test('compose links runs that carry an href', (t) => {
+  const pdf = pdfium.compose([
+    { type: 'paragraph', text: ['Open ', { text: 'the site', href: 'https://runs.example' }] },
+    { type: 'list', items: [[{ text: 'item', href: 'https://list.example' }]] }
+  ])
+  t.alike(
+    linksOf(pdf).map((link) => link.uri),
+    ['https://runs.example', 'https://list.example']
+  )
+})
+
+test('compose links every line a wrapped link covers', (t) => {
+  const url = 'https://wrap.example/' + 'a'.repeat(150)
+  const links = linksOf(pdfium.compose(`Long: [${'word '.repeat(40)}](${url}) ${url}`))
+  t.ok(links.length >= 4, `${links.length} link areas`)
+  t.ok(links.every((link) => link.uri === url))
+  const tops = new Set(links.map((link) => Math.round(link.y)))
+  t.is(tops.size, links.length, 'one area per line')
+})
+
+test('compose links a URL on the page it lands on', (t) => {
+  const pdf = pdfium.compose('Filler.\n\n'.repeat(80) + 'See https://late.example')
+  const [link] = linksOf(pdf)
+  t.is(link.uri, 'https://late.example')
+  t.is(link.page, pdfium.pageCount(pdf) - 1)
 })
 
 test('compose and draw errors carry a code', (t) => {
