@@ -1,0 +1,49 @@
+diff --git a/fpdfsdk/fpdf_view.cpp b/fpdfsdk/fpdf_view.cpp
+index af43639..ed2402e 100644
+--- a/fpdfsdk/fpdf_view.cpp
++++ b/fpdfsdk/fpdf_view.cpp
+@@ -493,6 +493,30 @@ FPDF_EXPORT FPDF_PAGE FPDF_CALLCONV FPDF_LoadPage(FPDF_DOCUMENT document,
+   return FPDFPageFromIPDFPage(pPage.Leak());
+ }
+ 
++FPDF_EXPORT FPDF_PAGE FPDF_CALLCONV
++FPDF_LoadPageWithoutContent(FPDF_DOCUMENT document, int page_index) {
++#ifdef PDF_ENABLE_XFA
++  return FPDF_LoadPage(document, page_index);
++#else
++  auto* doc = CPDFDocumentFromFPDFDocument(document);
++  if (!doc) {
++    return nullptr;
++  }
++
++  if (page_index < 0 || page_index >= FPDF_GetPageCount(document)) {
++    return nullptr;
++  }
++
++  RetainPtr<CPDF_Dictionary> dict = doc->GetMutablePageDictionary(page_index);
++  if (!CPDF_Page::IsValidPageDictLoose(dict)) {
++    return nullptr;
++  }
++
++  auto pPage = pdfium::MakeRetain<CPDF_Page>(doc, std::move(dict));
++  return FPDFPageFromIPDFPage(pPage.Leak());
++#endif  // PDF_ENABLE_XFA
++}
++
+ FPDF_EXPORT float FPDF_CALLCONV FPDF_GetPageWidthF(FPDF_PAGE page) {
+   IPDF_Page* pPage = IPDFPageFromFPDFPage(page);
+   return pPage ? pPage->GetPageWidth() : 0.0f;
+diff --git a/public/fpdfview.h b/public/fpdfview.h
+index 9dab9e8..8a2cfb5 100644
+--- a/public/fpdfview.h
++++ b/public/fpdfview.h
+@@ -722,6 +722,9 @@ FPDF_EXPORT int FPDF_CALLCONV FPDF_GetPageCount(FPDF_DOCUMENT document);
+ FPDF_EXPORT FPDF_PAGE FPDF_CALLCONV FPDF_LoadPage(FPDF_DOCUMENT document,
+                                                   int page_index);
+ 
++FPDF_EXPORT FPDF_PAGE FPDF_CALLCONV
++FPDF_LoadPageWithoutContent(FPDF_DOCUMENT document, int page_index);
++
+ // Experimental API
+ // Function: FPDF_GetPageWidthF
+ //          Get page width.
