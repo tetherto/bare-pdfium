@@ -1,0 +1,44 @@
+diff --git a/core/fpdfapi/font/cpdf_fontencoding.cpp b/core/fpdfapi/font/cpdf_fontencoding.cpp
+index beeaed0..c60c3fb 100644
+--- a/core/fpdfapi/font/cpdf_fontencoding.cpp
++++ b/core/fpdfapi/font/cpdf_fontencoding.cpp
+@@ -1658,6 +1658,19 @@ uint32_t PDF_FindCode(pdfium::span<const uint16_t> pCodes, uint16_t unicode) {
+ }  // namespace
+ 
+ int CPDF_FontEncoding::CharCodeFromUnicode(wchar_t unicode) const {
++  if (static_cast<uint32_t>(unicode) < std::size(first_charcodes_)) {
++    if (!has_first_charcodes_) {
++      first_charcodes_.fill(-1);
++      for (size_t i = std::size(unicodes_); i > 0; --i) {
++        const uint32_t value = static_cast<uint32_t>(unicodes_[i - 1]);
++        if (value < std::size(first_charcodes_)) {
++          first_charcodes_[value] = static_cast<int16_t>(i - 1);
++        }
++      }
++      has_first_charcodes_ = true;
++    }
++    return first_charcodes_[static_cast<uint32_t>(unicode)];
++  }
+   for (size_t i = 0; i < std::size(unicodes_); i++) {
+     if (unicodes_[i] == unicode) {
+       return static_cast<int>(i);
+diff --git a/core/fpdfapi/font/cpdf_fontencoding.h b/core/fpdfapi/font/cpdf_fontencoding.h
+index f5498fd..01391fb 100644
+--- a/core/fpdfapi/font/cpdf_fontencoding.h
++++ b/core/fpdfapi/font/cpdf_fontencoding.h
+@@ -55,12 +55,15 @@ class CPDF_FontEncoding {
+ 
+   void SetUnicode(uint8_t charcode, wchar_t unicode) {
+     unicodes_[charcode] = unicode;
++    has_first_charcodes_ = false;
+   }
+ 
+   RetainPtr<CPDF_Object> Realize(WeakPtr<ByteStringPool> pPool) const;
+ 
+  private:
+   std::array<wchar_t, kEncodingTableSize> unicodes_ = {};
++  mutable std::array<int16_t, kEncodingTableSize> first_charcodes_ = {};
++  mutable bool has_first_charcodes_ = false;
+ };
+ 
+ #endif  // CORE_FPDFAPI_FONT_CPDF_FONTENCODING_H_
