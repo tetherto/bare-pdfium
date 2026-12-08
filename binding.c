@@ -474,16 +474,6 @@ bare_pdfium__set_int(js_env_t *env, js_value_t *object, const char *name, int64_
   assert(err == 0);
 }
 
-static void
-bare_pdfium__set_bool(js_env_t *env, js_value_t *object, const char *name, bool value) {
-  int err;
-  js_value_t *val;
-  err = js_get_boolean(env, value, &val);
-  assert(err == 0);
-  err = js_set_named_property(env, object, name, val);
-  assert(err == 0);
-}
-
 // Copy any PDFium bitmap (BGRA/BGRx/BGR/Gray) into the RGBA the image pipeline expects.
 static bool
 bare_pdfium__raster(FPDF_BITMAP bitmap, bare_pdfium_raster_t *raster) {
@@ -715,6 +705,65 @@ bare_pdfium__text_result(js_env_t *env, const unsigned short *text, size_t units
               : js_create_string_utf8(env, (const utf8_t *) "", 0, &result);
   assert(err == 0);
   return result;
+}
+
+typedef struct {
+  unsigned short *text;
+  size_t units;
+} bare_pdfium_string_t;
+
+#define BARE_PDFIUM_STRING_UNITS 128
+
+typedef struct {
+  unsigned short units[BARE_PDFIUM_STRING_UNITS];
+  unsigned short *heap;
+} bare_pdfium_string_buffer_t;
+
+typedef unsigned long (*bare_pdfium_string_fn)(void *context, void *buffer, unsigned long bytes);
+
+static bare_pdfium_string_t
+bare_pdfium__read_string(bare_pdfium_string_buffer_t *buffer, bare_pdfium_string_fn fn, void *context) {
+  buffer->heap = NULL;
+  unsigned short *text = buffer->units;
+  unsigned long bytes = fn(context, text, sizeof(buffer->units));
+  if (bytes > sizeof(buffer->units)) {
+    text = buffer->heap = malloc(bytes);
+    if (text == NULL) return (bare_pdfium_string_t){NULL, 0};
+    bytes = fn(context, text, bytes);
+  }
+  if (bytes <= 2) return (bare_pdfium_string_t){NULL, 0};
+  return (bare_pdfium_string_t){text, bytes / 2 - 1};
+}
+
+typedef struct {
+  unsigned short *units;
+  size_t count;
+  size_t capacity;
+  bool failed;
+} bare_pdfium_text_t;
+
+static void
+bare_pdfium__text_append(bare_pdfium_text_t *text, const unsigned short *units, size_t count) {
+  if (text->failed || count == 0) return;
+  if (text->count + count > text->capacity) {
+    size_t capacity = text->capacity ? text->capacity : 256;
+    while (capacity < text->count + count)
+      capacity *= 2;
+    unsigned short *grown = realloc(text->units, capacity * sizeof(unsigned short));
+    if (grown == NULL) {
+      text->failed = true;
+      return;
+    }
+    text->units = grown;
+    text->capacity = capacity;
+  }
+  memcpy(text->units + text->count, units, count * sizeof(unsigned short));
+  text->count += count;
+}
+
+static js_value_t *
+bare_pdfium__text_value(js_env_t *env, const bare_pdfium_text_t *text) {
+  return bare_pdfium__text_result(env, text->units, text->count);
 }
 
 static js_value_t *
@@ -1122,6 +1171,15 @@ bare_pdfium__box_numbers(const bare_pdfium_box_t *box, double *out) {
   out[1] = round(box->bottom * 1000) / 1000;
   out[2] = round((box->right - box->left) * 1000) / 1000;
   out[3] = round((box->top - box->bottom) * 1000) / 1000;
+}
+
+static js_value_t *
+bare_pdfium__boxes_value(js_env_t *env, const bare_pdfium_box_t *boxes, size_t count) {
+  void *data;
+  js_value_t *result = bare_pdfium__typedarray(env, js_float64array, sizeof(double), count * 4, &data);
+  for (size_t i = 0; i < count; i++)
+    bare_pdfium__box_numbers(&boxes[i], (double *) data + i * 4);
+  return result;
 }
 
 static js_value_t *
@@ -1576,17 +1634,6 @@ bare_pdfium__utf16_equal(const utf16_t *a, const utf16_t *b) {
 }
 
 static js_value_t *
-bare_pdfium__utf16_value(js_env_t *env, const utf16_t *str) {
-  size_t len = 0;
-  while (str[len])
-    len++;
-  js_value_t *result;
-  int err = js_create_string_utf16le(env, str, len, &result);
-  assert(err == 0);
-  return result;
-}
-
-static js_value_t *
 bare_pdfium_create(js_env_t *env, js_callback_info_t *info) {
   int err;
 
@@ -1786,21 +1833,37 @@ bare_pdfium__watermark_pages(FPDF_DOCUMENT doc, const int *pages, size_t len, co
   return error;
 }
 
+enum {
+  BARE_PDFIUM_WIDGET_PAGE,
+  BARE_PDFIUM_WIDGET_TYPE,
+  BARE_PDFIUM_WIDGET_FLAGS,
+  BARE_PDFIUM_WIDGET_OPTIONS,
+  BARE_PDFIUM_WIDGET_NAME,
+  BARE_PDFIUM_WIDGET_VALUE,
+  BARE_PDFIUM_WIDGET_EXPORT_VALUE,
+  BARE_PDFIUM_WIDGET_FIELDS
+};
+
+enum {
+  BARE_PDFIUM_WIDGET_READ_ONLY = 1,
+  BARE_PDFIUM_WIDGET_REQUIRED = 2,
+  BARE_PDFIUM_WIDGET_EDITABLE = 4,
+  BARE_PDFIUM_WIDGET_MULTI_SELECT = 8,
+  BARE_PDFIUM_WIDGET_CHECKED = 16
+};
+
 typedef struct {
-  int page;
-  int type;
-  int flags;
-  bool checked;
-  utf16_t *name;
-  utf16_t *value;
-  utf16_t *export_value;
-  int option_count;
-  utf16_t **options;
-  bool *selected;
-  struct {
-    double left, bottom, right, top;
-  } rect;
-} bare_pdfium_widget_t;
+  int32_t *fields;
+  bare_pdfium_box_t *rects;
+  size_t count;
+  size_t capacity;
+  int32_t *option_units;
+  uint8_t *option_selected;
+  size_t option_count;
+  size_t option_capacity;
+  bare_pdfium_text_t text;
+  bool failed;
+} bare_pdfium_widgets_t;
 
 typedef enum {
   BARE_PDFIUM_ENTRY_CHECK,
@@ -1823,9 +1886,7 @@ typedef struct {
   FPDF_PAGE page;
   FPDF_ANNOTATION annot;
   int page_index;
-  bare_pdfium_widget_t *widgets;
-  size_t widget_count;
-  size_t widget_cap;
+  bare_pdfium_widgets_t *widgets;
   bare_pdfium_entry_t *entries;
   size_t entry_count;
 } bare_pdfium_form_walk_t;
@@ -1893,173 +1954,188 @@ bare_pdfium__walk_widgets(FPDF_DOCUMENT doc, bare_pdfium_form_walk_t *walk, bare
   return error;
 }
 
+typedef struct {
+  FPDF_FORMHANDLE form;
+  FPDF_ANNOTATION annot;
+  bare_pdfium_annot_text_fn fn;
+  int option;
+} bare_pdfium_annot_string_t;
+
+static unsigned long
+bare_pdfium__annot_string(void *context, void *buffer, unsigned long bytes) {
+  bare_pdfium_annot_string_t *source = (bare_pdfium_annot_string_t *) context;
+  if (source->fn) return source->fn(source->form, source->annot, (FPDF_WCHAR *) buffer, bytes);
+  return FPDFAnnot_GetOptionLabel(source->form, source->annot, source->option, (FPDF_WCHAR *) buffer, bytes);
+}
+
+static int32_t
+bare_pdfium__collect_string(bare_pdfium_widgets_t *widgets, bare_pdfium_annot_string_t *source) {
+  bare_pdfium_string_buffer_t buffer;
+  bare_pdfium_string_t string = bare_pdfium__read_string(&buffer, bare_pdfium__annot_string, source);
+  size_t units = 0;
+  while (units < string.units && string.text[units] != 0)
+    units++;
+  size_t before = widgets->text.count;
+  bare_pdfium__text_append(&widgets->text, string.text, units);
+  free(buffer.heap);
+  return (int32_t) (widgets->text.count - before);
+}
+
+static int
+bare_pdfium__widget_type(int type) {
+  switch (type) {
+  case FPDF_FORMFIELD_PUSHBUTTON:
+    return 1;
+  case FPDF_FORMFIELD_CHECKBOX:
+    return 2;
+  case FPDF_FORMFIELD_RADIOBUTTON:
+    return 3;
+  case FPDF_FORMFIELD_COMBOBOX:
+    return 4;
+  case FPDF_FORMFIELD_LISTBOX:
+    return 5;
+  case FPDF_FORMFIELD_TEXTFIELD:
+    return 6;
+  case FPDF_FORMFIELD_SIGNATURE:
+    return 7;
+  default:
+    return 0;
+  }
+}
+
 static void
 bare_pdfium__collect_widget(bare_pdfium_form_walk_t *walk) {
-  if (walk->widget_count == walk->widget_cap) {
-    walk->widget_cap = walk->widget_cap ? walk->widget_cap * 2 : 16;
-    walk->widgets = realloc(walk->widgets, walk->widget_cap * sizeof(bare_pdfium_widget_t));
+  bare_pdfium_widgets_t *widgets = walk->widgets;
+  if (widgets->failed) return;
+
+  if (widgets->count == widgets->capacity) {
+    size_t capacity = widgets->capacity ? widgets->capacity * 2 : 16;
+    int32_t *fields = realloc(widgets->fields, capacity * BARE_PDFIUM_WIDGET_FIELDS * sizeof(int32_t));
+    if (fields) widgets->fields = fields;
+    bare_pdfium_box_t *rects = fields ? realloc(widgets->rects, capacity * sizeof(bare_pdfium_box_t)) : NULL;
+    if (rects) widgets->rects = rects;
+    if (fields == NULL || rects == NULL) {
+      widgets->failed = true;
+      return;
+    }
+    widgets->capacity = capacity;
   }
 
   FPDF_FORMHANDLE form = walk->form;
   FPDF_ANNOTATION annot = walk->annot;
-  bare_pdfium_widget_t *widget = &walk->widgets[walk->widget_count++];
+  int32_t *fields = widgets->fields + widgets->count * BARE_PDFIUM_WIDGET_FIELDS;
+  bare_pdfium_box_t *box = &widgets->rects[widgets->count++];
 
-  widget->page = walk->page_index;
-  widget->type = FPDFAnnot_GetFormFieldType(form, annot);
-  widget->flags = FPDFAnnot_GetFormFieldFlags(form, annot);
-  widget->checked = FPDFAnnot_IsChecked(form, annot);
-  widget->name = bare_pdfium__annot_text(form, annot, FPDFAnnot_GetFormFieldName);
-  widget->value = bare_pdfium__annot_text(form, annot, FPDFAnnot_GetFormFieldValue);
-  widget->export_value = bare_pdfium__annot_text(form, annot, FPDFAnnot_GetFormFieldExportValue);
-  widget->option_count = 0;
-  widget->options = NULL;
-  widget->selected = NULL;
+  int type = FPDFAnnot_GetFormFieldType(form, annot);
+  int flags = FPDFAnnot_GetFormFieldFlags(form, annot);
+
+  fields[BARE_PDFIUM_WIDGET_PAGE] = walk->page_index;
+  fields[BARE_PDFIUM_WIDGET_TYPE] = bare_pdfium__widget_type(type);
+  fields[BARE_PDFIUM_WIDGET_FLAGS] =
+    ((flags & FPDF_FORMFLAG_READONLY) ? BARE_PDFIUM_WIDGET_READ_ONLY : 0) |
+    ((flags & FPDF_FORMFLAG_REQUIRED) ? BARE_PDFIUM_WIDGET_REQUIRED : 0) |
+    ((flags & FPDF_FORMFLAG_CHOICE_EDIT) ? BARE_PDFIUM_WIDGET_EDITABLE : 0) |
+    ((flags & FPDF_FORMFLAG_CHOICE_MULTI_SELECT) ? BARE_PDFIUM_WIDGET_MULTI_SELECT : 0) |
+    (FPDFAnnot_IsChecked(form, annot) ? BARE_PDFIUM_WIDGET_CHECKED : 0);
+  fields[BARE_PDFIUM_WIDGET_OPTIONS] = 0;
+
+  bare_pdfium_annot_string_t source = {form, annot, FPDFAnnot_GetFormFieldName, 0};
+  fields[BARE_PDFIUM_WIDGET_NAME] = bare_pdfium__collect_string(widgets, &source);
+  source.fn = FPDFAnnot_GetFormFieldValue;
+  fields[BARE_PDFIUM_WIDGET_VALUE] = bare_pdfium__collect_string(widgets, &source);
+  source.fn = FPDFAnnot_GetFormFieldExportValue;
+  fields[BARE_PDFIUM_WIDGET_EXPORT_VALUE] = bare_pdfium__collect_string(widgets, &source);
+
   FS_RECTF rect;
   if (FPDFAnnot_GetRect(annot, &rect)) {
-    widget->rect.left = fmin(rect.left, rect.right);
-    widget->rect.right = fmax(rect.left, rect.right);
-    widget->rect.bottom = fmin(rect.bottom, rect.top);
-    widget->rect.top = fmax(rect.bottom, rect.top);
+    box->left = fmin(rect.left, rect.right);
+    box->right = fmax(rect.left, rect.right);
+    box->bottom = fmin(rect.bottom, rect.top);
+    box->top = fmax(rect.bottom, rect.top);
   } else {
-    widget->rect.left = widget->rect.right = widget->rect.bottom = widget->rect.top = 0;
+    box->left = box->right = box->bottom = box->top = 0;
   }
 
-  if (widget->type == FPDF_FORMFIELD_COMBOBOX || widget->type == FPDF_FORMFIELD_LISTBOX) {
+  if (type == FPDF_FORMFIELD_COMBOBOX || type == FPDF_FORMFIELD_LISTBOX) {
     int count = FPDFAnnot_GetOptionCount(form, annot);
     if (count > 0) {
-      widget->option_count = count;
-      widget->options = malloc(count * sizeof(utf16_t *));
-      widget->selected = malloc(count * sizeof(bool));
+      size_t needed = widgets->option_count + (size_t) count;
+      if (needed > widgets->option_capacity) {
+        size_t capacity = widgets->option_capacity ? widgets->option_capacity : 16;
+        while (capacity < needed)
+          capacity *= 2;
+        int32_t *units = realloc(widgets->option_units, capacity * sizeof(int32_t));
+        if (units) widgets->option_units = units;
+        uint8_t *selected = units ? realloc(widgets->option_selected, capacity) : NULL;
+        if (selected) widgets->option_selected = selected;
+        if (units == NULL || selected == NULL) {
+          widgets->failed = true;
+          return;
+        }
+        widgets->option_capacity = capacity;
+      }
+      fields[BARE_PDFIUM_WIDGET_OPTIONS] = count;
+      source.fn = NULL;
       for (int i = 0; i < count; i++) {
-        widget->options[i] = bare_pdfium__option_label(form, annot, i);
-        widget->selected[i] = FPDFAnnot_IsOptionSelected(form, annot, i);
+        source.option = i;
+        widgets->option_units[widgets->option_count] = bare_pdfium__collect_string(widgets, &source);
+        widgets->option_selected[widgets->option_count] = FPDFAnnot_IsOptionSelected(form, annot, i) ? 1 : 0;
+        widgets->option_count++;
       }
     }
   }
 }
 
 static void
-bare_pdfium__free_widgets(bare_pdfium_widget_t *widgets, size_t count) {
-  for (size_t i = 0; i < count; i++) {
-    free(widgets[i].name);
-    free(widgets[i].value);
-    free(widgets[i].export_value);
-    for (int j = 0; j < widgets[i].option_count; j++)
-      free(widgets[i].options[j]);
-    free(widgets[i].options);
-    free(widgets[i].selected);
-  }
-  free(widgets);
+bare_pdfium__free_widgets(bare_pdfium_widgets_t *widgets) {
+  free(widgets->fields);
+  free(widgets->rects);
+  free(widgets->option_units);
+  free(widgets->option_selected);
+  free(widgets->text.units);
+  memset(widgets, 0, sizeof(*widgets));
 }
 
 static const char *
-bare_pdfium__form_widgets(FPDF_DOCUMENT doc, bare_pdfium_widget_t **widgets, size_t *count) {
-  bare_pdfium_form_walk_t walk = {0};
+bare_pdfium__form_widgets(FPDF_DOCUMENT doc, bare_pdfium_widgets_t *widgets) {
+  bare_pdfium_form_walk_t walk = {.widgets = widgets};
   const char *error = FPDF_GetFormType(doc) == FORMTYPE_NONE
                         ? NULL
                         : bare_pdfium__walk_widgets(doc, &walk, bare_pdfium__collect_widget);
-  if (error) {
-    bare_pdfium__free_widgets(walk.widgets, walk.widget_count);
-    return error;
-  }
-  *widgets = walk.widgets;
-  *count = walk.widget_count;
-  return NULL;
-}
-
-static const char *
-bare_pdfium__field_type(int type) {
-  switch (type) {
-  case FPDF_FORMFIELD_PUSHBUTTON:
-    return "button";
-  case FPDF_FORMFIELD_CHECKBOX:
-    return "checkbox";
-  case FPDF_FORMFIELD_RADIOBUTTON:
-    return "radio";
-  case FPDF_FORMFIELD_COMBOBOX:
-    return "combobox";
-  case FPDF_FORMFIELD_LISTBOX:
-    return "listbox";
-  case FPDF_FORMFIELD_TEXTFIELD:
-    return "text";
-  case FPDF_FORMFIELD_SIGNATURE:
-    return "signature";
-  default:
-    return "unknown";
-  }
-}
-
-static void
-bare_pdfium__set_text(js_env_t *env, js_value_t *object, const char *name, const char *text) {
-  js_value_t *value;
-  int err = js_create_string_utf8(env, (const utf8_t *) text, -1, &value);
-  assert(err == 0);
-  err = js_set_named_property(env, object, name, value);
-  assert(err == 0);
-}
-
-static void
-bare_pdfium__set_field_flags(js_env_t *env, js_value_t *object, int flags) {
-  bare_pdfium__set_bool(env, object, "readOnly", (flags & FPDF_FORMFLAG_READONLY) != 0);
-  bare_pdfium__set_bool(env, object, "required", (flags & FPDF_FORMFLAG_REQUIRED) != 0);
-  bare_pdfium__set_bool(env, object, "editable", (flags & FPDF_FORMFLAG_CHOICE_EDIT) != 0);
-  bare_pdfium__set_bool(env, object, "multiSelect", (flags & FPDF_FORMFLAG_CHOICE_MULTI_SELECT) != 0);
+  if (error == NULL && (widgets->failed || widgets->text.failed)) error = BARE_PDFIUM_E_MEMORY;
+  if (error) bare_pdfium__free_widgets(widgets);
+  return error;
 }
 
 static js_value_t *
-bare_pdfium__widgets_result(js_env_t *env, const bare_pdfium_widget_t *widgets, size_t count) {
+bare_pdfium__widgets_result(js_env_t *env, const bare_pdfium_widgets_t *widgets) {
   int err;
 
   js_value_t *result;
-  err = js_create_array(env, &result);
+  err = js_create_array_with_length(env, 5, &result);
   assert(err == 0);
 
-  for (size_t i = 0; i < count; i++) {
-    const bare_pdfium_widget_t *widget = &widgets[i];
+  void *data;
+  js_value_t *value = bare_pdfium__typedarray(env, js_int32array, sizeof(int32_t), widgets->count * BARE_PDFIUM_WIDGET_FIELDS, &data);
+  if (widgets->count) memcpy(data, widgets->fields, widgets->count * BARE_PDFIUM_WIDGET_FIELDS * sizeof(int32_t));
+  err = js_set_element(env, result, 0, value);
+  assert(err == 0);
 
-    js_value_t *item;
-    err = js_create_object(env, &item);
-    assert(err == 0);
+  err = js_set_element(env, result, 1, bare_pdfium__boxes_value(env, widgets->rects, widgets->count));
+  assert(err == 0);
 
-    bare_pdfium__set_int(env, item, "page", widget->page);
-    bare_pdfium_box_t rect = {widget->rect.left, widget->rect.bottom, widget->rect.right, widget->rect.top};
-    err = js_set_named_property(env, item, "rect", bare_pdfium__box_value(env, &rect));
-    assert(err == 0);
-    bare_pdfium__set_text(env, item, "type", bare_pdfium__field_type(widget->type));
-    bare_pdfium__set_field_flags(env, item, widget->flags);
-    bare_pdfium__set_bool(env, item, "checked", widget->checked);
+  value = bare_pdfium__typedarray(env, js_int32array, sizeof(int32_t), widgets->option_count, &data);
+  if (widgets->option_count) memcpy(data, widgets->option_units, widgets->option_count * sizeof(int32_t));
+  err = js_set_element(env, result, 2, value);
+  assert(err == 0);
 
-    err = js_set_named_property(env, item, "name", bare_pdfium__utf16_value(env, widget->name));
-    assert(err == 0);
-    err = js_set_named_property(env, item, "value", bare_pdfium__utf16_value(env, widget->value));
-    assert(err == 0);
-    err = js_set_named_property(env, item, "exportValue", bare_pdfium__utf16_value(env, widget->export_value));
-    assert(err == 0);
+  value = bare_pdfium__typedarray(env, js_uint8array, 1, widgets->option_count, &data);
+  if (widgets->option_count) memcpy(data, widgets->option_selected, widgets->option_count);
+  err = js_set_element(env, result, 3, value);
+  assert(err == 0);
 
-    js_value_t *options, *selected;
-    err = js_create_array(env, &options);
-    assert(err == 0);
-    err = js_create_array(env, &selected);
-    assert(err == 0);
-
-    for (int j = 0; j < widget->option_count; j++) {
-      err = js_set_element(env, options, (uint32_t) j, bare_pdfium__utf16_value(env, widget->options[j]));
-      assert(err == 0);
-      js_value_t *flag;
-      err = js_get_boolean(env, widget->selected[j], &flag);
-      assert(err == 0);
-      err = js_set_element(env, selected, (uint32_t) j, flag);
-      assert(err == 0);
-    }
-
-    err = js_set_named_property(env, item, "options", options);
-    assert(err == 0);
-    err = js_set_named_property(env, item, "selected", selected);
-    assert(err == 0);
-
-    err = js_set_element(env, result, (uint32_t) i, item);
-    assert(err == 0);
-  }
+  err = js_set_element(env, result, 4, bare_pdfium__text_value(env, &widgets->text));
+  assert(err == 0);
 
   return result;
 }
@@ -2268,8 +2344,7 @@ struct bare_pdfium_edit_job_s {
   const char *error;
   uint8_t *data;
   size_t len;
-  bare_pdfium_widget_t *widgets;
-  size_t widget_count;
+  bare_pdfium_widgets_t widgets;
   bare_pdfium_draw_item_t *items;
   size_t item_count;
 };
@@ -2366,7 +2441,7 @@ bare_pdfium__save_setup(js_env_t *env, js_value_t **argv, bare_pdfium_edit_job_t
 
 static const char *
 bare_pdfium__widgets_work(bare_pdfium_edit_job_t *job) {
-  return bare_pdfium__form_widgets(job->handle->doc, &job->widgets, &job->widget_count);
+  return bare_pdfium__form_widgets(job->handle->doc, &job->widgets);
 }
 
 static void
@@ -2412,7 +2487,7 @@ bare_pdfium__edit_result(js_env_t *env, bare_pdfium_edit_job_t *job) {
     err = js_create_arraybuffer(env, 0, NULL, &result);
     assert(err == 0);
   } else if (job->result == BARE_PDFIUM_RESULT_WIDGETS) {
-    result = bare_pdfium__widgets_result(env, job->widgets, job->widget_count);
+    result = bare_pdfium__widgets_result(env, &job->widgets);
   } else {
     err = js_get_undefined(env, &result);
     assert(err == 0);
@@ -2428,7 +2503,7 @@ bare_pdfium__free_edit(bare_pdfium_edit_job_t *job) {
   free(job->font);
   free(job->data);
   bare_pdfium__free_entries(job->entries, job->entry_count);
-  bare_pdfium__free_widgets(job->widgets, job->widget_count);
+  bare_pdfium__free_widgets(&job->widgets);
   for (size_t i = 0; i < job->item_count; i++) {
     free(job->items[i].text);
     free(job->items[i].uri);
@@ -3075,34 +3150,6 @@ bare_pdfium__on_env_teardown(void *data) {
   bare_pdfium__unlock();
 }
 
-typedef struct {
-  unsigned short *text;
-  size_t units;
-} bare_pdfium_string_t;
-
-#define BARE_PDFIUM_STRING_UNITS 128
-
-typedef struct {
-  unsigned short units[BARE_PDFIUM_STRING_UNITS];
-  unsigned short *heap;
-} bare_pdfium_string_buffer_t;
-
-typedef unsigned long (*bare_pdfium_string_fn)(void *context, void *buffer, unsigned long bytes);
-
-static bare_pdfium_string_t
-bare_pdfium__read_string(bare_pdfium_string_buffer_t *buffer, bare_pdfium_string_fn fn, void *context) {
-  buffer->heap = NULL;
-  unsigned short *text = buffer->units;
-  unsigned long bytes = fn(context, text, sizeof(buffer->units));
-  if (bytes > sizeof(buffer->units)) {
-    text = buffer->heap = malloc(bytes);
-    if (text == NULL) return (bare_pdfium_string_t){NULL, 0};
-    bytes = fn(context, text, bytes);
-  }
-  if (bytes <= 2) return (bare_pdfium_string_t){NULL, 0};
-  return (bare_pdfium_string_t){text, bytes / 2 - 1};
-}
-
 static js_value_t *
 bare_pdfium__string_or_null(js_env_t *env, bare_pdfium_string_t string) {
   js_value_t *result;
@@ -3240,37 +3287,6 @@ bare_pdfium_page_box(js_env_t *env, js_callback_info_t *info) {
 
 static const size_t BARE_PDFIUM_MAX_OUTLINE = 65536;
 static const int BARE_PDFIUM_MAX_OUTLINE_DEPTH = 64;
-
-typedef struct {
-  unsigned short *units;
-  size_t count;
-  size_t capacity;
-  bool failed;
-} bare_pdfium_text_t;
-
-static void
-bare_pdfium__text_append(bare_pdfium_text_t *text, const unsigned short *units, size_t count) {
-  if (text->failed || count == 0) return;
-  if (text->count + count > text->capacity) {
-    size_t capacity = text->capacity ? text->capacity : 256;
-    while (capacity < text->count + count)
-      capacity *= 2;
-    unsigned short *grown = realloc(text->units, capacity * sizeof(unsigned short));
-    if (grown == NULL) {
-      text->failed = true;
-      return;
-    }
-    text->units = grown;
-    text->capacity = capacity;
-  }
-  memcpy(text->units + text->count, units, count * sizeof(unsigned short));
-  text->count += count;
-}
-
-static js_value_t *
-bare_pdfium__text_value(js_env_t *env, const bare_pdfium_text_t *text) {
-  return bare_pdfium__text_result(env, text->units, text->count);
-}
 
 typedef struct {
   int32_t *items;
@@ -3450,15 +3466,6 @@ bare_pdfium__add_hit(bare_pdfium_hits_t *hits, FPDF_TEXTPAGE text_page, int inde
     hit[2]++;
   }
   return true;
-}
-
-static js_value_t *
-bare_pdfium__boxes_value(js_env_t *env, const bare_pdfium_box_t *boxes, size_t count) {
-  void *data;
-  js_value_t *result = bare_pdfium__typedarray(env, js_float64array, sizeof(double), count * 4, &data);
-  for (size_t i = 0; i < count; i++)
-    bare_pdfium__box_numbers(&boxes[i], (double *) data + i * 4);
-  return result;
 }
 
 static js_value_t *
