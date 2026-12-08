@@ -292,3 +292,17 @@ test('fontFaces gives a face its English names', { skip: !fs.existsSync(STHEITI)
   const names = pdfium.fontFaces(fs.readFileSync(STHEITI)).map(({ name }) => name)
   t.alike(names, ['Heiti TC Light', 'Heiti SC Light'])
 })
+
+test('a no-subsetting fallback PDFium cannot load leaves the others cut', (t) => {
+  const broken = withFsType(NOTO, 0x0108)
+  const tables = broken.readUInt16BE(4)
+  for (let i = 0; i < tables; i++) {
+    if (broken.toString('latin1', 12 + i * 16, 16 + i * 16) === 'CFF ') {
+      const offset = broken.readUInt32BE(12 + i * 16 + 8)
+      broken.fill(0, offset, offset + broken.readUInt32BE(12 + i * 16 + 12))
+    }
+  }
+  const pdf = pdfium.compose('这是', { fallbackFonts: [broken, NOTO] })
+  t.is(flat(pdf), '这是')
+  t.ok(subsetTagged(pdf))
+})
