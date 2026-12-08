@@ -1,0 +1,128 @@
+diff --git a/core/fpdfapi/edit/cpdf_creator.cpp b/core/fpdfapi/edit/cpdf_creator.cpp
+index 86c6229..f76cfea 100644
+--- a/core/fpdfapi/edit/cpdf_creator.cpp
++++ b/core/fpdfapi/edit/cpdf_creator.cpp
+@@ -92,6 +92,12 @@ bool FileBufferArchive::WriteBlock(pdfium::span<const uint8_t> buffer) {
+   }
+ 
+   pdfium::span<const uint8_t> src_span = buffer;
++  if (src_span.size() >= buffer_.size()) {
++    if (!Flush() || !backing_file_->WriteBlock(src_span)) {
++      return false;
++    }
++    src_span = pdfium::span<const uint8_t>();
++  }
+   while (!src_span.empty()) {
+     size_t copy_size = std::min(available_.size(), src_span.size());
+     available_ = fxcrt::spancpy(available_, src_span.first(copy_size));
+diff --git a/core/fpdfapi/parser/cpdf_cross_ref_table.cpp b/core/fpdfapi/parser/cpdf_cross_ref_table.cpp
+index 2670e5d..096ee58 100644
+--- a/core/fpdfapi/parser/cpdf_cross_ref_table.cpp
++++ b/core/fpdfapi/parser/cpdf_cross_ref_table.cpp
+@@ -62,6 +62,13 @@ bool CPDF_CrossRefTable::AddCompressed(uint32_t obj_num,
+   return true;
+ }
+ 
++CPDF_CrossRefTable::ObjectInfo& CPDF_CrossRefTable::InfoFor(uint32_t obj_num) {
++  if (objects_info_.empty() || objects_info_.rbegin()->first < obj_num) {
++    return objects_info_.try_emplace(objects_info_.end(), obj_num)->second;
++  }
++  return objects_info_[obj_num];
++}
++
+ bool CPDF_CrossRefTable::AddNormal(uint32_t obj_num,
+                                    uint16_t gen_num,
+                                    bool is_object_stream,
+@@ -70,7 +77,7 @@ bool CPDF_CrossRefTable::AddNormal(uint32_t obj_num,
+     return false;
+   }
+ 
+-  auto& info = objects_info_[obj_num];
++  auto& info = InfoFor(obj_num);
+   if (info.gennum > gen_num) {
+     return true;
+   }
+@@ -87,7 +94,7 @@ bool CPDF_CrossRefTable::SetFree(uint32_t obj_num, uint16_t gen_num) {
+     return false;
+   }
+ 
+-  auto& info = objects_info_[obj_num];
++  auto& info = InfoFor(obj_num);
+   info.type = ObjectType::kFree;
+   info.gennum = gen_num;
+   info.pos = 0;
+diff --git a/core/fpdfapi/parser/cpdf_cross_ref_table.h b/core/fpdfapi/parser/cpdf_cross_ref_table.h
+index 9eac778..4d89c37 100644
+--- a/core/fpdfapi/parser/cpdf_cross_ref_table.h
++++ b/core/fpdfapi/parser/cpdf_cross_ref_table.h
+@@ -78,6 +78,7 @@ class CPDF_CrossRefTable {
+ 
+  private:
+   void UpdateInfo(std::map<uint32_t, ObjectInfo> new_objects_info);
++  ObjectInfo& InfoFor(uint32_t obj_num);
+   void UpdateTrailer(RetainPtr<CPDF_Dictionary> new_trailer);
+ 
+   RetainPtr<CPDF_Dictionary> trailer_;
+diff --git a/core/fpdfapi/parser/cpdf_document.cpp b/core/fpdfapi/parser/cpdf_document.cpp
+index b70120b..3b4aa1c 100644
+--- a/core/fpdfapi/parser/cpdf_document.cpp
++++ b/core/fpdfapi/parser/cpdf_document.cpp
+@@ -44,13 +44,16 @@ enum class NodeType : bool {
+ 
+ // Note that this function may modify `kid_dict` to correct PDF spec violations.
+ // Same reasoning as CountPages() below.
+-NodeType GetNodeType(RetainPtr<CPDF_Dictionary> kid_dict) {
+-  const ByteString kid_type_value = kid_dict->GetNameFor("Type");
+-  if (kid_type_value == "Pages") {
+-    return NodeType::kBranch;
+-  }
+-  if (kid_type_value == "Page") {
+-    return NodeType::kLeaf;
++NodeType GetNodeType(const RetainPtr<CPDF_Dictionary>& kid_dict) {
++  RetainPtr<const CPDF_Object> kid_type = kid_dict->GetObjectFor("Type");
++  if (kid_type && kid_type->IsName()) {
++    const ByteString kid_type_value = kid_type->GetString();
++    if (kid_type_value == "Page") {
++      return NodeType::kLeaf;
++    }
++    if (kid_type_value == "Pages") {
++      return NodeType::kBranch;
++    }
+   }
+ 
+   // Even though /Type is required for page tree nodes and page objects, PDFs
+diff --git a/core/fpdfapi/parser/cpdf_syntax_parser.cpp b/core/fpdfapi/parser/cpdf_syntax_parser.cpp
+index abd1229..c32ec42 100644
+--- a/core/fpdfapi/parser/cpdf_syntax_parser.cpp
++++ b/core/fpdfapi/parser/cpdf_syntax_parser.cpp
+@@ -132,7 +132,7 @@ bool CPDF_SyntaxParser::ReadBlockAt(FX_FILESIZE read_pos) {
+   return true;
+ }
+ 
+-bool CPDF_SyntaxParser::GetNextChar(uint8_t& ch) {
++bool CPDF_SyntaxParser::ReadNextChar(uint8_t& ch) {
+   FX_FILESIZE pos = pos_ + header_offset_;
+   if (pos >= file_len_) {
+     return false;
+diff --git a/core/fpdfapi/parser/cpdf_syntax_parser.h b/core/fpdfapi/parser/cpdf_syntax_parser.h
+index 32612d2..ca2f4b4 100644
+--- a/core/fpdfapi/parser/cpdf_syntax_parser.h
++++ b/core/fpdfapi/parser/cpdf_syntax_parser.h
+@@ -73,7 +73,16 @@ class CPDF_SyntaxParser {
+ 
+   RetainPtr<CPDF_ReadValidator> GetValidator() const;
+   uint32_t GetDirectNum();
+-  bool GetNextChar(uint8_t& ch);
++  bool GetNextChar(uint8_t& ch) {
++    const FX_FILESIZE pos = pos_ + header_offset_;
++    if (pos < file_len_ && IsPositionRead(pos)) {
++      ch = file_buf_[pos - buf_offset_];
++      pos_++;
++      return true;
++    }
++    return ReadNextChar(ch);
++  }
++  bool ReadNextChar(uint8_t& ch);
+ 
+   // The document size may be smaller than the file size.
+   // The syntax parser use position relative to document
