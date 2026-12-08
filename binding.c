@@ -184,6 +184,7 @@ typedef struct {
   int width;
   int height;
   uint8_t *rgba;
+  FPDF_BITMAP bitmap;
 } bare_pdfium_raster_t;
 
 typedef struct {
@@ -581,53 +582,14 @@ bare_pdfium__set_int(js_env_t *env, js_value_t *object, const char *name, int64_
   assert(err == 0);
 }
 
-// Copy any PDFium bitmap (BGRA/BGRx/BGR/Gray) into the RGBA the image pipeline expects.
-static bool
-bare_pdfium__raster(FPDF_BITMAP bitmap, bare_pdfium_raster_t *raster) {
-  int width = FPDFBitmap_GetWidth(bitmap);
-  int height = FPDFBitmap_GetHeight(bitmap);
-  uint8_t *data = malloc((size_t) width * (size_t) height * 4);
-  if (data == NULL) return false;
-
-  int stride = FPDFBitmap_GetStride(bitmap);
-  int format = FPDFBitmap_GetFormat(bitmap);
-  const uint8_t *pixels = (const uint8_t *) FPDFBitmap_GetBuffer(bitmap);
-
-  for (int y = 0; y < height; y++) {
-    const uint8_t *src = pixels + (size_t) y * stride;
-    uint8_t *dst = data + (size_t) y * width * 4;
-    for (int x = 0; x < width; x++) {
-      uint8_t r, g, b, a;
-      switch (format) {
-      case FPDFBitmap_BGRA:
-        b = src[x * 4 + 0], g = src[x * 4 + 1], r = src[x * 4 + 2], a = src[x * 4 + 3];
-        break;
-      case FPDFBitmap_BGRx:
-        b = src[x * 4 + 0], g = src[x * 4 + 1], r = src[x * 4 + 2], a = 255;
-        break;
-      case FPDFBitmap_BGR:
-        b = src[x * 3 + 0], g = src[x * 3 + 1], r = src[x * 3 + 2], a = 255;
-        break;
-      case FPDFBitmap_Gray:
-        r = g = b = src[x], a = 255;
-        break;
-      default:
-        r = g = b = 0, a = 255;
-        break;
-      }
-      dst[x * 4 + 0] = r, dst[x * 4 + 1] = g, dst[x * 4 + 2] = b, dst[x * 4 + 3] = a;
-    }
-  }
-
-  raster->width = width;
-  raster->height = height;
-  raster->rgba = data;
-  return true;
-}
-
 static void
 bare_pdfium__finalize_buffer(js_env_t *env, void *data, void *finalize_hint) {
   free(data);
+}
+
+static void
+bare_pdfium__finalize_bitmap(js_env_t *env, void *data, void *finalize_hint) {
+  FPDFBitmap_Destroy((FPDF_BITMAP) finalize_hint);
 }
 
 // Hands the raster's pixels to the returned arraybuffer, which frees them once collected.
@@ -645,7 +607,11 @@ bare_pdfium__raster_result(js_env_t *env, bare_pdfium_raster_t *raster) {
   size_t len = (size_t) raster->width * (size_t) raster->height * 4;
 
   js_value_t *buffer;
-  err = js_create_external_arraybuffer(env, raster->rgba, len, bare_pdfium__finalize_buffer, NULL, &buffer);
+  if (raster->bitmap) {
+    err = js_create_external_arraybuffer(env, raster->rgba, len, bare_pdfium__finalize_bitmap, raster->bitmap, &buffer);
+  } else {
+    err = js_create_external_arraybuffer(env, raster->rgba, len, bare_pdfium__finalize_buffer, NULL, &buffer);
+  }
   assert(err == 0);
   raster->rgba = NULL;
 
@@ -747,6 +713,7 @@ bare_pdfium__render_page(bare_pdfium_doc_t *handle, int page_index, double scale
   result->width = (int) width;
   result->height = (int) height;
   result->rgba = rgba;
+  result->bitmap = NULL;
   return NULL;
 }
 
@@ -1414,7 +1381,7 @@ bare_pdfium_extract_images(js_env_t *env, js_callback_info_t *info) {
       break;
     }
 
-    FPDF_BITMAP bitmap = FPDFImageObj_GetRenderedBitmap(handle->doc, page, object);
+    FPDF_BITMAP bitmap = FPDFImageObj_GetRenderedBitmapRGBA(handle->doc, page, object);
     if (bitmap == NULL) continue;
 
     int64_t pixels = (int64_t) FPDFBitmap_GetWidth(bitmap) * FPDFBitmap_GetHeight(bitmap);
@@ -1430,13 +1397,18 @@ bare_pdfium_extract_images(js_env_t *env, js_callback_info_t *info) {
       continue;
     }
 
-    if (bare_pdfium__raster(bitmap, &images[count])) {
-      boxes[count] = found.boxes[i];
-      count++;
-    } else {
-      error = BARE_PDFIUM_E_MEMORY;
+    int width = FPDFBitmap_GetWidth(bitmap);
+    if (FPDFBitmap_GetFormat(bitmap) != FPDFBitmap_BGRA || FPDFBitmap_GetStride(bitmap) != width * 4) {
+      FPDFBitmap_Destroy(bitmap);
+      continue;
     }
-    FPDFBitmap_Destroy(bitmap);
+
+    images[count].width = width;
+    images[count].height = FPDFBitmap_GetHeight(bitmap);
+    images[count].rgba = (uint8_t *) FPDFBitmap_GetBuffer(bitmap);
+    images[count].bitmap = bitmap;
+    boxes[count] = found.boxes[i];
+    count++;
   }
 
   free(found.objects);
@@ -1447,7 +1419,7 @@ bare_pdfium_extract_images(js_env_t *env, js_callback_info_t *info) {
 
   if (error) {
     for (uint32_t i = 0; i < count; i++)
-      free(images[i].rgba);
+      FPDFBitmap_Destroy(images[i].bitmap);
     free(images);
     free(boxes);
     bare_pdfium__throw(env, error);
