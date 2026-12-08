@@ -1,0 +1,32 @@
+diff --git a/core/fxge/agg/cfx_agg_devicedriver.cpp b/core/fxge/agg/cfx_agg_devicedriver.cpp
+index 24351a5..01282c8 100644
+--- a/core/fxge/agg/cfx_agg_devicedriver.cpp
++++ b/core/fxge/agg/cfx_agg_devicedriver.cpp
+@@ -695,6 +695,13 @@ void CFX_AggRenderer::CompositeSpanARGB(uint8_t* dest_scan,
+           if (src_alpha == 255) {
+             *(reinterpret_cast<uint32_t*>(dest_scan)) = color_;
+           } else {
++            if (dest_scan[3] == 255) {
++              dest_scan[0] = AlphaMerge(dest_scan[0], bgr.red, src_alpha);
++              dest_scan[1] = AlphaMerge(dest_scan[1], bgr.green, src_alpha);
++              dest_scan[2] = AlphaMerge(dest_scan[2], bgr.blue, src_alpha);
++              dest_scan += 4;
++              continue;
++            }
+             uint8_t dest_alpha =
+                 dest_scan[3] + src_alpha - dest_scan[3] * src_alpha / 255;
+             dest_scan[3] = dest_alpha;
+@@ -727,6 +734,13 @@ void CFX_AggRenderer::CompositeSpanARGB(uint8_t* dest_scan,
+             dest_scan += 2;
+             continue;
+           }
++          if (dest_scan[3] == 255) {
++            dest_scan[0] = AlphaMerge(dest_scan[0], bgr.blue, src_alpha);
++            dest_scan[1] = AlphaMerge(dest_scan[1], bgr.green, src_alpha);
++            dest_scan[2] = AlphaMerge(dest_scan[2], bgr.red, src_alpha);
++            dest_scan += 4;
++            continue;
++          }
+           uint8_t dest_alpha =
+               dest_scan[3] + src_alpha - dest_scan[3] * src_alpha / 255;
+           dest_scan[3] = dest_alpha;
