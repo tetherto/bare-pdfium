@@ -129,6 +129,11 @@ function composeInto(content, opts) {
   }
 }
 
+exports.fontFaces = function fontFaces(font) {
+  const data = bytes(font, 'font')
+  return require('./lib/ttf').faces(data)
+}
+
 exports.compose = function composePdf(content, opts) {
   const own = options(opts)
   const doc = composeInto(content, own)

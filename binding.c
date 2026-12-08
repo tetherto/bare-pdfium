@@ -119,6 +119,9 @@ typedef struct {
   FPDF_FILEACCESS access;
   FPDF_FONT *fonts;
   size_t font_count;
+  // a font loaded from bytes is cut to its glyphs on save, unless imported pages could share it
+  bool own_fonts;
+  bool imported;
   struct bare_pdfium_image_s *images;
   size_t image_count;
   js_env_t *env;
@@ -1607,12 +1610,17 @@ bare_pdfium__write_block(FPDF_FILEWRITE *self, const void *data, unsigned long s
 }
 
 static const char *
-bare_pdfium__save_document(FPDF_DOCUMENT doc, bool remove_security, uint8_t **data, size_t *len) {
+bare_pdfium__save_document(bare_pdfium_doc_t *handle, bool remove_security, uint8_t **data, size_t *len) {
   bare_pdfium_writer_t writer = {0};
   writer.base.version = 1;
   writer.base.WriteBlock = bare_pdfium__write_block;
 
-  if (!FPDF_SaveAsCopy(doc, &writer.base, remove_security ? FPDF_REMOVE_SECURITY : FPDF_NO_INCREMENTAL)) {
+  // PDFium subsets every new font a page's own text uses, and imported pages are new objects too,
+  // whose form XObjects and appearances may use glyphs it cannot see
+  FPDF_DWORD flags = remove_security ? FPDF_REMOVE_SECURITY : FPDF_NO_INCREMENTAL;
+  if (handle->own_fonts && !handle->imported) flags |= FPDF_SUBSET_NEW_FONTS;
+
+  if (!FPDF_SaveAsCopy(handle->doc, &writer.base, flags)) {
     free(writer.data);
     return BARE_PDFIUM_E_SAVE;
   }
@@ -2215,6 +2223,12 @@ bare_pdfium__import_work(bare_pdfium_edit_job_t *job) {
   return ok ? NULL : BARE_PDFIUM_E_IMPORT;
 }
 
+static const char *
+bare_pdfium__import_pages_work(bare_pdfium_edit_job_t *job) {
+  job->handle->imported = true;
+  return bare_pdfium__import_work(job);
+}
+
 static void
 bare_pdfium__import_setup(js_env_t *env, js_value_t **argv, bare_pdfium_edit_job_t *job) {
   job->source_value = argv[1];
@@ -2222,7 +2236,7 @@ bare_pdfium__import_setup(js_env_t *env, js_value_t **argv, bare_pdfium_edit_job
   job->pages = bare_pdfium__copy_pages(env, argv[2], &job->pages_len);
   int err = js_get_value_int32(env, argv[3], &job->number);
   assert(err == 0);
-  job->work = bare_pdfium__import_work;
+  job->work = bare_pdfium__import_pages_work;
 }
 
 static const char *
@@ -2240,6 +2254,7 @@ bare_pdfium__rotate_setup(js_env_t *env, js_value_t **argv, bare_pdfium_edit_job
 
 static const char *
 bare_pdfium__watermark_work(bare_pdfium_edit_job_t *job) {
+  if (job->font) job->handle->own_fonts = true;
   return bare_pdfium__watermark_pages(
     job->handle->doc, job->pages, job->pages_len, job->text, job->font, job->font_len, job->size, job->angle, job->color, job->flag
   );
@@ -2277,7 +2292,7 @@ bare_pdfium__watermark_setup(js_env_t *env, js_value_t **argv, bare_pdfium_edit_
 
 static const char *
 bare_pdfium__save_work(bare_pdfium_edit_job_t *job) {
-  return bare_pdfium__save_document(job->handle->doc, job->flag, &job->data, &job->len);
+  return bare_pdfium__save_document(job->handle, job->flag, &job->data, &job->len);
 }
 
 static void
@@ -2885,6 +2900,7 @@ bare_pdfium_load_font(js_env_t *env, js_callback_info_t *info) {
       handle->fonts = fonts;
       handle->fonts[handle->font_count] = font;
       index = (int32_t) handle->font_count++;
+      if (is_bytes) handle->own_fonts = true;
     } else {
       FPDFFont_Close(font);
     }

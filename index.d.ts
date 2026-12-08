@@ -66,7 +66,7 @@ export interface WatermarkOptions extends PageOptions {
   color?: [number, number, number]
   opacity?: number
   position?: 'over' | 'under'
-  font?: Uint8Array | null
+  font?: FontFile | null
 }
 
 export type Color = [number, number, number]
@@ -133,12 +133,15 @@ export type Block =
   | { type: 'rule' }
   | { type: 'pageBreak' }
 
+/** TrueType or OpenType font bytes, or one face of a .ttc or .otc collection (face 0 by default) */
+export type FontFile = Uint8Array | { data: Uint8Array; face?: number }
+
 export type FontSource =
   | 'Helvetica'
   | 'Times'
   | 'Courier'
-  | Uint8Array
-  | { regular: Uint8Array; bold?: Uint8Array; italic?: Uint8Array; boldItalic?: Uint8Array }
+  | FontFile
+  | { regular: FontFile; bold?: FontFile; italic?: FontFile; boldItalic?: FontFile }
 
 export interface ComposeOptions {
   pageSize?: 'A4' | 'A5' | 'Letter' | 'Legal' | [number, number]
@@ -146,6 +149,8 @@ export interface ComposeOptions {
   margin?: number
   font?: FontSource
   monoFont?: FontSource
+  /** fonts tried in order for each character `font` cannot draw; one is embedded only when a character needs it */
+  fallbackFonts?: FontFile[] | null
   fontSize?: number
   lineHeight?: number
   pageNumbers?: boolean
@@ -297,7 +302,7 @@ export class Doc {
   charBoxes(page: number): Float32Array
   charBoxesAsync(page: number): Promise<Float32Array>
   addPage(opts?: AddPageOptions): number
-  loadFont(font: string | Uint8Array): number
+  loadFont(font: string | FontFile): number
   measureText(text: string, font: number, size: number): number
   fontMetrics(font: number, size: number): { ascent: number; descent: number }
   draw(page: number, items: DrawItem[]): void
@@ -394,6 +399,14 @@ export function fillFieldsAsync(
   opts?: OpenOptions
 ): Promise<Uint8Array>
 
+export interface FontFace {
+  family: string
+  style: string
+  name: string
+}
+
+/** the names of each face of a font, or of each face of a .ttc or .otc collection in order */
+export function fontFaces(font: Uint8Array): FontFace[]
 export function compose(content: string | Block[], opts?: ComposeOptions): Uint8Array
 
 export function composeAsync(content: string | Block[], opts?: ComposeOptions): Promise<Uint8Array>
