@@ -18,6 +18,7 @@
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#include <unicode/uclean.h>
 #include <utf.h>
 #include <uv.h>
 
@@ -30,6 +31,7 @@ static size_t bare_pdfium_envs = 0;
 static size_t bare_pdfium_documents = 0;
 
 static uv_once_t bare_pdfium_lock_once = UV_ONCE_INIT;
+static uv_once_t bare_pdfium_exit_once = UV_ONCE_INIT;
 static uv_mutex_t bare_pdfium_lock_mutex;
 
 // Rendering a page at an absurd scale would allocate gigabytes; cap each side.
@@ -202,6 +204,18 @@ bare_pdfium__lock(void) {
 static void
 bare_pdfium__unlock(void) {
   uv_mutex_unlock(&bare_pdfium_lock_mutex);
+}
+
+// HarfBuzz asks ICU for its normalizer when it cuts a font to its glyphs, and keeps the pointer, so
+// ICU is cleaned up only at exit, after HarfBuzz's own exit handler, which was registered later
+static void
+bare_pdfium__icu_cleanup(void) {
+  u_cleanup();
+}
+
+static void
+bare_pdfium__on_exit(void) {
+  atexit(bare_pdfium__icu_cleanup);
 }
 
 static void
@@ -3721,6 +3735,8 @@ bare_pdfium_load_image(js_env_t *env, js_callback_info_t *info) {
 static js_value_t *
 bare_pdfium_exports(js_env_t *env, js_value_t *exports) {
   int err;
+
+  uv_once(&bare_pdfium_exit_once, bare_pdfium__on_exit);
 
   bare_pdfium__lock();
   bare_pdfium_envs++;
