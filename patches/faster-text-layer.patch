@@ -1,0 +1,215 @@
+diff --git a/core/fpdfapi/font/cpdf_font.cpp b/core/fpdfapi/font/cpdf_font.cpp
+index 232b056..1ebe4ff 100644
+--- a/core/fpdfapi/font/cpdf_font.cpp
++++ b/core/fpdfapi/font/cpdf_font.cpp
+@@ -107,6 +107,19 @@ WideString CPDF_Font::UnicodeFromCharCode(uint32_t charcode) const {
+   return to_unicode_map_ ? to_unicode_map_->Lookup(charcode) : WideString();
+ }
+ 
++WideString CPDF_Font::CachedUnicodeFromCharCode(uint32_t charcode) const {
++  if (!unicode_cache_) {
++    unicode_cache_ = std::make_unique<std::array<UnicodeCacheEntry, 256>>();
++  }
++  UnicodeCacheEntry& entry = (*unicode_cache_)[charcode % 256];
++  if (!entry.filled || entry.charcode != charcode) {
++    entry.unicode = UnicodeFromCharCode(charcode);
++    entry.charcode = charcode;
++    entry.filled = true;
++  }
++  return entry.unicode;
++}
++
+ uint32_t CPDF_Font::CharCodeFromUnicode(wchar_t unicode) const {
+   if (!to_unicode_loaded_) {
+     LoadUnicodeMap();
+diff --git a/core/fpdfapi/font/cpdf_font.h b/core/fpdfapi/font/cpdf_font.h
+index b5dff86..069e74f 100644
+--- a/core/fpdfapi/font/cpdf_font.h
++++ b/core/fpdfapi/font/cpdf_font.h
+@@ -9,6 +9,7 @@
+ 
+ #include <stdint.h>
+ 
++#include <array>
+ #include <memory>
+ #include <optional>
+ #include <utility>
+@@ -106,6 +107,7 @@ class CPDF_Font : public Retainable, public Observable {
+   virtual int GlyphFromCharCodeExt(uint32_t charcode);
+ #endif
+   virtual WideString UnicodeFromCharCode(uint32_t charcode) const;
++  WideString CachedUnicodeFromCharCode(uint32_t charcode) const;
+   virtual uint32_t CharCodeFromUnicode(wchar_t Unicode) const;
+   virtual bool HasFontWidths() const;
+ 
+@@ -187,6 +189,12 @@ class CPDF_Font : public Retainable, public Observable {
+   ByteString base_font_name_;
+   mutable std::unique_ptr<CPDF_ToUnicodeMap> to_unicode_map_;
+   mutable bool to_unicode_loaded_ = false;
++  struct UnicodeCacheEntry {
++    uint32_t charcode = 0;
++    bool filled = false;
++    WideString unicode;
++  };
++  mutable std::unique_ptr<std::array<UnicodeCacheEntry, 256>> unicode_cache_;
+   bool will_be_destroyed_ = false;
+   int flags_ = 0;
+   int stem_v_ = 0;
+diff --git a/core/fpdftext/cpdf_textpage.cpp b/core/fpdftext/cpdf_textpage.cpp
+index 13ff030..d85cb04 100644
+--- a/core/fpdftext/cpdf_textpage.cpp
++++ b/core/fpdftext/cpdf_textpage.cpp
+@@ -162,6 +162,13 @@ bool IsRectIntersect(const CFX_FloatRect& rect1, const CFX_FloatRect& rect2) {
+   return !rect.IsEmpty();
+ }
+ 
++bool IsRightToLeftChar(wchar_t wc) {
++  const pdfium::unicode::BidiClass bidi_class =
++      pdfium::unicode::GetBidiClass(wc);
++  return bidi_class == pdfium::unicode::BidiClass::kR ||
++         bidi_class == pdfium::unicode::BidiClass::kAL;
++}
++
+ bool IsRightToLeft(const CPDF_TextObject& text_obj) {
+   RetainPtr<const CPDF_Font> font = text_obj.GetFont();
+   const size_t nItems = text_obj.CountItems();
+@@ -169,7 +176,7 @@ bool IsRightToLeft(const CPDF_TextObject& text_obj) {
+   str.Reserve(nItems);
+   for (size_t i = 0; i < nItems; ++i) {
+     CPDF_TextObject::Item item = text_obj.GetItemInfo(i);
+-    WideString unicode = font->UnicodeFromCharCode(item.char_code_);
++    WideString unicode = font->CachedUnicodeFromCharCode(item.char_code_);
+     wchar_t wc = unicode.Front();  // Front() safe when empty.
+     if (wc == 0) {
+       wc = item.char_code_;
+@@ -360,8 +367,14 @@ CPDF_TextPage::CharInfo::CharInfo(CharType char_type,
+       origin_(origin),
+       char_box_(char_box),
+       matrix_(matrix),
+-      text_object_(text_object) {
+-  loose_char_box_ = GetLooseBounds(*this);
++      text_object_(text_object) {}
++
++const CFX_FloatRect& CPDF_TextPage::CharInfo::loose_char_box() const {
++  if (!has_loose_char_box_) {
++    loose_char_box_ = GetLooseBounds(*this);
++    has_loose_char_box_ = true;
++  }
++  return loose_char_box_;
+ }
+ 
+ CPDF_TextPage::CharInfo::CharInfo(const CharInfo&) = default;
+@@ -820,9 +833,12 @@ void CPDF_TextPage::CloseTempLine() {
+ 
+   WideString str = temp_text_buf_.MakeString();
+   bool prev_char_is_space = false;
++  bool has_right_to_left_char = false;
+   for (size_t i = 0; i < str.GetLength(); ++i) {
+     if (str[i] != ' ') {
+       prev_char_is_space = false;
++      has_right_to_left_char =
++          has_right_to_left_char || IsRightToLeftChar(str[i]);
+       continue;
+     }
+     if (prev_char_is_space) {
+@@ -833,6 +849,15 @@ void CPDF_TextPage::CloseTempLine() {
+     }
+     prev_char_is_space = true;
+   }
++  if (!rtl_ && !has_right_to_left_char) {
++    auto char_span = pdfium::span(temp_char_list_).first(str.GetLength());
++    for (auto [c, info] : fxcrt::Zip(str.span(), char_span)) {
++      AddCharInfo(c, info, /*is_rtl=*/false);
++    }
++    temp_char_list_.clear();
++    temp_text_buf_.Delete(0, temp_text_buf_.GetLength());
++    return;
++  }
+   CFX_BidiString bidi(str, /*auto_order=*/false);
+   if (rtl_) {
+     bidi.SetOverallDirectionRight();
+@@ -1210,7 +1235,7 @@ CPDF_TextPage::GenerateCharacter CPDF_TextPage::ProcessInsertObject(
+   const CFX_FloatRect& this_rect = text_obj->GetRect();
+   const CFX_FloatRect& prev_rect = prev_text_obj_->GetRect();
+   WideString unicode =
+-      text_obj->GetFont()->UnicodeFromCharCode(item.char_code_);
++      text_obj->GetFont()->CachedUnicodeFromCharCode(item.char_code_);
+   if (unicode.IsEmpty()) {
+     unicode += static_cast<wchar_t>(item.char_code_);
+   }
+@@ -1294,7 +1319,8 @@ CPDF_TextPage::GenerateCharacter CPDF_TextPage::ProcessInsertObject(
+   }
+ 
+   WideString prev_str =
+-      prev_text_obj_->GetFont()->UnicodeFromCharCode(prev_item.char_code_);
++      prev_text_obj_->GetFont()->CachedUnicodeFromCharCode(
++          prev_item.char_code_);
+   if (prev_str.Back() == L' ') {
+     return GenerateCharacter::kNone;
+   }
+@@ -1340,7 +1366,8 @@ bool CPDF_TextPage::ProcessGenerateCharacter(GenerateCharacter type,
+       if (text_object->CharCount() == 1) {
+         CPDF_TextObject::Item item = text_object->GetCharInfo(0);
+         WideString unicode =
+-            text_object->GetFont()->UnicodeFromCharCode(item.char_code_);
++            text_object->GetFont()->CachedUnicodeFromCharCode(
++                item.char_code_);
+         if (unicode.IsEmpty()) {
+           unicode += static_cast<wchar_t>(item.char_code_);
+         }
+@@ -1372,6 +1399,7 @@ bool CPDF_TextPage::ProcessTextObjectItems(CPDF_TextObject* text_object,
+   RetainPtr<CPDF_Font> const font = text_object->GetFont();
+ 
+   float spacing = 0;
++  bool has_right_to_left_char = false;
+   const size_t nItems = text_object->CountItems();
+   const std::vector<float>& kernings = text_object->GetCharKernings();
+   for (size_t i = 0; i < nItems; ++i) {
+@@ -1403,7 +1431,14 @@ bool CPDF_TextPage::ProcessTextObjectItems(CPDF_TextObject* text_object,
+     }
+ 
+     spacing = 0;
+-    WideString unicode = font->UnicodeFromCharCode(item.char_code_);
++    WideString unicode = font->CachedUnicodeFromCharCode(item.char_code_);
++    wchar_t direction_char = unicode.Front();
++    if (direction_char == 0) {
++      direction_char = item.char_code_;
++    }
++    if (direction_char && IsRightToLeftChar(direction_char)) {
++      has_right_to_left_char = true;
++    }
+     CharType char_type = CharType::kNormal;
+     if (unicode.IsEmpty() && item.char_code_) {
+       unicode += static_cast<wchar_t>(item.char_code_);
+@@ -1472,7 +1507,7 @@ bool CPDF_TextPage::ProcessTextObjectItems(CPDF_TextObject* text_object,
+   }
+   // Tell the caller to reverse the temporary text buffers if RTL text has a
+   // mirrored matrix (determinant < 0).
+-  const bool is_rtl = IsRightToLeft(*text_object);
++  const bool is_rtl = has_right_to_left_char && IsRightToLeft(*text_object);
+   return is_rtl && (matrix.a * matrix.d - matrix.b * matrix.c) < 0;
+ }
+ 
+diff --git a/core/fpdftext/cpdf_textpage.h b/core/fpdftext/cpdf_textpage.h
+index be83cc9..adf4809 100644
+--- a/core/fpdftext/cpdf_textpage.h
++++ b/core/fpdftext/cpdf_textpage.h
+@@ -66,7 +66,7 @@ class CPDF_TextPage {
+     const CFX_PointF& origin() const { return origin_; }
+ 
+     const CFX_FloatRect& char_box() const { return char_box_; }
+-    const CFX_FloatRect& loose_char_box() const { return loose_char_box_; }
++    const CFX_FloatRect& loose_char_box() const;
+ 
+     const CFX_Matrix& matrix() const { return matrix_; }
+ 
+@@ -79,7 +79,8 @@ class CPDF_TextPage {
+     uint32_t char_code_ = 0;
+     CFX_PointF origin_;
+     CFX_FloatRect char_box_;
+-    CFX_FloatRect loose_char_box_;
++    mutable CFX_FloatRect loose_char_box_;
++    mutable bool has_loose_char_box_ = false;
+     CFX_Matrix matrix_;
+     UnownedPtr<CPDF_TextObject> text_object_;
+   };
