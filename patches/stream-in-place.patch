@@ -1,0 +1,201 @@
+diff --git a/core/fpdfapi/parser/cpdf_read_validator.cpp b/core/fpdfapi/parser/cpdf_read_validator.cpp
+index 85b01a0..242f77a 100644
+--- a/core/fpdfapi/parser/cpdf_read_validator.cpp
++++ b/core/fpdfapi/parser/cpdf_read_validator.cpp
+@@ -53,6 +53,22 @@ void CPDF_ReadValidator::ResetErrors() {
+   has_unavailable_data_ = false;
+ }
+ 
++pdfium::span<const uint8_t> CPDF_ReadValidator::GetSpanAt(FX_FILESIZE offset,
++                                                          size_t size) {
++  if (offset < 0) {
++    return {};
++  }
++
++  FX_SAFE_FILESIZE end_offset = offset;
++  end_offset += size;
++  if (!end_offset.IsValid() || end_offset.ValueOrDie() > file_size_ ||
++      !IsDataRangeAvailable(offset, size)) {
++    return {};
++  }
++
++  return file_read_->GetSpanAt(offset, size);
++}
++
+ bool CPDF_ReadValidator::ReadBlockAtOffset(pdfium::span<uint8_t> buffer,
+                                            FX_FILESIZE offset) {
+   if (offset < 0) {
+diff --git a/core/fpdfapi/parser/cpdf_read_validator.h b/core/fpdfapi/parser/cpdf_read_validator.h
+index d0a615e..46a472d 100644
+--- a/core/fpdfapi/parser/cpdf_read_validator.h
++++ b/core/fpdfapi/parser/cpdf_read_validator.h
+@@ -47,6 +47,8 @@ class CPDF_ReadValidator final : public IFX_SeekableReadStream {
+   // IFX_SeekableReadStream overrides:
+   bool ReadBlockAtOffset(pdfium::span<uint8_t> buffer,
+                          FX_FILESIZE offset) override;
++  pdfium::span<const uint8_t> GetSpanAt(FX_FILESIZE offset,
++                                        size_t size) override;
+   FX_FILESIZE GetSize() override;
+ 
+  protected:
+diff --git a/core/fpdfapi/parser/cpdf_stream.cpp b/core/fpdfapi/parser/cpdf_stream.cpp
+index 6d425cb..8bacb84 100644
+--- a/core/fpdfapi/parser/cpdf_stream.cpp
++++ b/core/fpdfapi/parser/cpdf_stream.cpp
+@@ -218,6 +218,14 @@ pdfium::span<const uint8_t> CPDF_Stream::GetInMemoryRawData() const {
+   return std::get<DataVector<uint8_t>>(data_);
+ }
+ 
++pdfium::span<const uint8_t> CPDF_Stream::GetRawDataInFile() const {
++  if (!IsFileBased()) {
++    return {};
++  }
++  return std::get<RetainPtr<IFX_SeekableReadStream>>(data_)->GetSpanAt(
++      0, GetRawSize());
++}
++
+ void CPDF_Stream::SetLengthInDict(int length) {
+   dict_->SetNewFor<CPDF_Number>("Length", length);
+ }
+diff --git a/core/fpdfapi/parser/cpdf_stream.h b/core/fpdfapi/parser/cpdf_stream.h
+index ffeea79..db83f1c 100644
+--- a/core/fpdfapi/parser/cpdf_stream.h
++++ b/core/fpdfapi/parser/cpdf_stream.h
+@@ -39,6 +39,7 @@ class CPDF_Stream final : public CPDF_Object {
+   // This is meant to be used by CPDF_StreamAcc only.
+   // Other callers should use CPDF_StreamAcc to access data in all cases.
+   pdfium::span<const uint8_t> GetInMemoryRawData() const;
++  pdfium::span<const uint8_t> GetRawDataInFile() const;
+ 
+   // Copies span or stream into internally-owned buffer.
+   void SetData(pdfium::span<const uint8_t> pData);
+diff --git a/core/fpdfapi/parser/cpdf_stream_acc.cpp b/core/fpdfapi/parser/cpdf_stream_acc.cpp
+index 66863ca..9cca5f7 100644
+--- a/core/fpdfapi/parser/cpdf_stream_acc.cpp
++++ b/core/fpdfapi/parser/cpdf_stream_acc.cpp
+@@ -82,6 +82,9 @@ pdfium::span<const uint8_t> CPDF_StreamAcc::GetSpan() const {
+   if (stream_ && stream_->IsMemoryBased()) {
+     return stream_->GetInMemoryRawData();
+   }
++  if (stream_ && stream_->IsFileBased()) {
++    return std::get<pdfium::raw_span<const uint8_t>>(data_);
++  }
+   return {};
+ }
+ 
+@@ -113,6 +116,12 @@ void CPDF_StreamAcc::ProcessRawData() {
+     return;
+   }
+ 
++  pdfium::span<const uint8_t> in_file = stream_->GetRawDataInFile();
++  if (!in_file.empty()) {
++    data_ = in_file;
++    return;
++  }
++
+   DataVector<uint8_t> data = ReadRawStream();
+   if (data.empty()) {
+     return;
+@@ -133,6 +142,9 @@ void CPDF_StreamAcc::ProcessFilteredData(uint32_t estimated_size,
+   if (stream_->IsMemoryBased()) {
+     src_span = stream_->GetInMemoryRawData();
+     src_data = src_span;
++  } else if (!stream_->GetRawDataInFile().empty()) {
++    src_span = stream_->GetRawDataInFile();
++    src_data = src_span;
+   } else {
+     DataVector<uint8_t> temp_src_data = ReadRawStream();
+     if (temp_src_data.empty()) {
+diff --git a/core/fpdfapi/parser/cpdf_syntax_parser.cpp b/core/fpdfapi/parser/cpdf_syntax_parser.cpp
+index c32ec42..aa13d05 100644
+--- a/core/fpdfapi/parser/cpdf_syntax_parser.cpp
++++ b/core/fpdfapi/parser/cpdf_syntax_parser.cpp
+@@ -66,6 +66,18 @@ class ReadableSubStream final : public IFX_SeekableReadStream {
+     return file_read_->ReadBlockAtOffset(buffer, part_offset_ + offset);
+   }
+ 
++  pdfium::span<const uint8_t> GetSpanAt(FX_FILESIZE offset,
++                                        size_t size) override {
++    FX_SAFE_FILESIZE safe_end = offset;
++    safe_end += size;
++    if (offset < 0 || !safe_end.IsValid() ||
++        safe_end.ValueOrDie() > part_size_) {
++      return {};
++    }
++
++    return file_read_->GetSpanAt(part_offset_ + offset, size);
++  }
++
+   FX_FILESIZE GetSize() override { return part_size_; }
+ 
+  private:
+diff --git a/core/fxcrt/cfx_read_only_span_stream.cpp b/core/fxcrt/cfx_read_only_span_stream.cpp
+index 6640271..12ecb7c 100644
+--- a/core/fxcrt/cfx_read_only_span_stream.cpp
++++ b/core/fxcrt/cfx_read_only_span_stream.cpp
+@@ -19,6 +19,22 @@ FX_FILESIZE CFX_ReadOnlySpanStream::GetSize() {
+   return pdfium::checked_cast<FX_FILESIZE>(span_.size());
+ }
+ 
++pdfium::span<const uint8_t> CFX_ReadOnlySpanStream::GetSpanAt(
++    FX_FILESIZE offset,
++    size_t size) {
++  if (size == 0 || offset < 0) {
++    return {};
++  }
++
++  FX_SAFE_SIZE_T pos = size;
++  pos += offset;
++  if (!pos.IsValid() || pos.ValueOrDie() > span_.size()) {
++    return {};
++  }
++
++  return span_.subspan(pdfium::checked_cast<size_t>(offset), size);
++}
++
+ bool CFX_ReadOnlySpanStream::ReadBlockAtOffset(pdfium::span<uint8_t> buffer,
+                                                FX_FILESIZE offset) {
+   if (buffer.empty() || offset < 0) {
+diff --git a/core/fxcrt/cfx_read_only_span_stream.h b/core/fxcrt/cfx_read_only_span_stream.h
+index 8346b1e..b10b849 100644
+--- a/core/fxcrt/cfx_read_only_span_stream.h
++++ b/core/fxcrt/cfx_read_only_span_stream.h
+@@ -20,6 +20,8 @@ class CFX_ReadOnlySpanStream : public IFX_SeekableReadStream {
+   FX_FILESIZE GetSize() override;
+   bool ReadBlockAtOffset(pdfium::span<uint8_t> buffer,
+                          FX_FILESIZE offset) override;
++  pdfium::span<const uint8_t> GetSpanAt(FX_FILESIZE offset,
++                                        size_t size) override;
+ 
+   pdfium::span<const uint8_t> span() const { return span_; }
+ 
+diff --git a/core/fxcrt/fx_stream.cpp b/core/fxcrt/fx_stream.cpp
+index 33dbca5..dca2379 100644
+--- a/core/fxcrt/fx_stream.cpp
++++ b/core/fxcrt/fx_stream.cpp
+@@ -34,6 +34,12 @@ bool IFX_SeekableReadStream::IsEOF() {
+   return false;
+ }
+ 
++pdfium::span<const uint8_t> IFX_SeekableReadStream::GetSpanAt(
++    FX_FILESIZE offset,
++    size_t size) {
++  return {};
++}
++
+ FX_FILESIZE IFX_SeekableReadStream::GetPosition() {
+   return 0;
+ }
+diff --git a/core/fxcrt/fx_stream.h b/core/fxcrt/fx_stream.h
+index 7f8da50..46c41ac 100644
+--- a/core/fxcrt/fx_stream.h
++++ b/core/fxcrt/fx_stream.h
+@@ -55,6 +55,8 @@ class IFX_SeekableReadStream : virtual public Retainable,
+   virtual FX_FILESIZE GetPosition();
+   [[nodiscard]] virtual bool ReadBlockAtOffset(pdfium::span<uint8_t> buffer,
+                                                FX_FILESIZE offset) = 0;
++  virtual pdfium::span<const uint8_t> GetSpanAt(FX_FILESIZE offset,
++                                                size_t size);
+ };
+ 
+ class IFX_SeekableStream : public IFX_SeekableReadStream,
