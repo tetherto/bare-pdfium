@@ -1,0 +1,77 @@
+diff --git a/core/fpdfapi/parser/object_tree_traversal_util.cpp b/core/fpdfapi/parser/object_tree_traversal_util.cpp
+index eebcff1..a84bf3f 100644
+--- a/core/fpdfapi/parser/object_tree_traversal_util.cpp
++++ b/core/fpdfapi/parser/object_tree_traversal_util.cpp
+@@ -9,6 +9,7 @@
+ #include <map>
+ #include <queue>
+ #include <set>
++#include <unordered_map>
+ #include <utility>
+ #include <vector>
+ 
+@@ -36,11 +37,10 @@ class ObjectTreeTraverser {
+     // trailers are inlined.
+     if (root_object_number) {
+       referenced_objects_[root_object_number] = 1;
+-      object_number_map_[root] = root_object_number;
+     }
+ 
+     object_queue_.push(pdfium::WrapRetain(root));
+-    seen_objects_.insert(root);
++    object_number_map_[root] = root_object_number;
+   }
+   ~ObjectTreeTraverser() = default;
+ 
+@@ -147,20 +147,23 @@ class ObjectTreeTraverser {
+                      RetainPtr<const CPDF_Object> child_object) {
+     CHECK(parent_object);
+     CHECK(child_object);
+-    const bool inserted = seen_objects_.insert(child_object).second;
++    switch (child_object->GetType()) {
++      case CPDF_Object::kArray:
++      case CPDF_Object::kDictionary:
++      case CPDF_Object::kReference:
++      case CPDF_Object::kStream:
++        break;
++      default:
++        return;
++    }
++    const auto [it, inserted] =
++        object_number_map_.try_emplace(child_object.Get(), 0);
+     if (!inserted) {
+       return;
+     }
+     const uint32_t child_object_number = child_object->GetObjNum();
+-    if (child_object_number) {
+-      object_number_map_[child_object] = child_object_number;
+-    } else {
+-      // This search can fail for inlined trailers.
+-      auto it = object_number_map_.find(parent_object);
+-      if (it != object_number_map_.end()) {
+-        object_number_map_[child_object] = it->second;
+-      }
+-    }
++    it->second = child_object_number ? child_object_number
++                                     : GetObjectNumber(parent_object);
+     object_queue_.push(std::move(child_object));
+   }
+ 
+@@ -177,16 +180,7 @@ class ObjectTreeTraverser {
+   // - The same pointer never enters the queue twice.
+   std::queue<RetainPtr<const CPDF_Object>> object_queue_;
+ 
+-  // Map of objects to "top-level" object numbers. For inline objects, this is
+-  // the ancestor object with an object number. The keys are non-null and the
+-  // values are never 0.
+-  // This is used to prevent self-references, as a single PDF object, with
+-  // inlined objects, is represented by multiple CPDF_Objects.
+-  std::map<const CPDF_Object*, uint32_t> object_number_map_;
+-
+-  // Tracks traversed objects to prevent duplicates from getting into
+-  // `object_queue_` and `object_number_map_`.
+-  std::set<const CPDF_Object*> seen_objects_;
++  std::unordered_map<const CPDF_Object*, uint32_t> object_number_map_;
+ 
+   // Tracks which PDF objects are referenced.
+   // Key: object number
