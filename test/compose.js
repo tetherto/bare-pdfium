@@ -290,7 +290,21 @@ test('draw rejects bad items', (t) => {
   t.exception.all(() => doc.draw(0, [{ type: 'circle' }]), /type of text, rect, line, image, link/)
   t.exception.all(
     () => doc.draw(0, [{ type: 'link', uri: '', x: 0, y: 0, width: 1, height: 1 }]),
-    /link uri must be a non-empty string/
+    /link uri must be a well-formed string/
+  )
+  t.exception.all(
+    () =>
+      doc.draw(0, [
+        {
+          type: 'link',
+          uri: 'https://a.example/' + 'é'.repeat(1400),
+          x: 0,
+          y: 0,
+          width: 1,
+          height: 1
+        }
+      ]),
+    /8192 characters once encoded/
   )
   t.exception.all(
     () =>
@@ -753,6 +767,32 @@ test('compose links runs that carry an href', (t) => {
     linksOf(pdf).map((link) => link.uri),
     ['https://runs.example', 'https://list.example']
   )
+})
+
+test('compose links an image inside a link label to the outer target', (t) => {
+  const pdf = pdfium.compose(
+    [
+      '[Download ![icon](https://cdn.example/i.png) now](https://example.com/get)',
+      '',
+      '[![CI](https://img.example/b.svg)](https://ci.example)'
+    ].join('\n')
+  )
+  t.alike(
+    linksOf(pdf).map((link) => link.uri),
+    ['https://example.com/get', 'https://ci.example']
+  )
+  t.ok(texts(pdf)[0].includes('Download icon now'))
+})
+
+test('compose prints a link no PDF link can hold as plain text', (t) => {
+  const long = 'https://a.example/' + 'x'.repeat(9000)
+  const wide = 'https://ja.example/' + 'é'.repeat(1400)
+  const pdf = pdfium.compose(`see ${long}\n\n[wiki](${wide}) and [ok](https://ok.example)`)
+  t.alike(
+    linksOf(pdf).map((link) => link.uri),
+    ['https://ok.example']
+  )
+  t.ok(texts(pdf)[0].includes('wiki and ok'))
 })
 
 test('compose links every line a wrapped link covers', (t) => {
