@@ -1,0 +1,188 @@
+diff --git a/core/fpdfapi/edit/cpdf_creator.cpp b/core/fpdfapi/edit/cpdf_creator.cpp
+index f76cfea..eb65c03 100644
+--- a/core/fpdfapi/edit/cpdf_creator.cpp
++++ b/core/fpdfapi/edit/cpdf_creator.cpp
+@@ -10,9 +10,12 @@
+ 
+ #include <algorithm>
+ #include <array>
++#include <atomic>
+ #include <map>
+ #include <set>
++#include <thread>
+ #include <utility>
++#include <vector>
+ 
+ #include "core/fpdfapi/edit/cpdf_fontsubsetter.h"
+ #include "core/fpdfapi/parser/cpdf_array.h"
+@@ -24,9 +27,11 @@
+ #include "core/fpdfapi/parser/cpdf_number.h"
+ #include "core/fpdfapi/parser/cpdf_parser.h"
+ #include "core/fpdfapi/parser/cpdf_security_handler.h"
++#include "core/fpdfapi/parser/cpdf_stream.h"
+ #include "core/fpdfapi/parser/cpdf_string.h"
+ #include "core/fpdfapi/parser/fpdf_parser_utility.h"
+ #include "core/fpdfapi/parser/object_tree_traversal_util.h"
++#include "core/fxcodec/flate/flatemodule.h"
+ #include "core/fxcrt/check.h"
+ #include "core/fxcrt/check_op.h"
+ #include "core/fxcrt/containers/contains.h"
+@@ -125,6 +130,67 @@ bool OutputIndex(IFX_ArchiveStream* archive, FX_FILESIZE offset) {
+          archive->WriteByte(0);
+ }
+ 
++constexpr size_t kParallelStreamSize = 32 * 1024;
++constexpr size_t kParallelStreamBudget = 64 * 1024 * 1024;
++constexpr size_t kParallelStreamThreads = 8;
++
++CPDF_FlateEncoder::EncodedStreams EncodeStreamsInParallel(
++    const CPDF_Document* document,
++    const std::vector<uint32_t>& object_numbers) {
++  std::vector<const CPDF_Stream*> streams;
++  size_t budget = kParallelStreamBudget;
++  for (uint32_t objnum : object_numbers) {
++    RetainPtr<const CPDF_Object> object = document->GetIndirectObject(objnum);
++    const CPDF_Stream* stream = ToStream(object.Get());
++    if (!stream || !stream->IsMemoryBased() || stream->HasFilter()) {
++      continue;
++    }
++    const size_t size = stream->GetInMemoryRawData().size();
++    if (size < kParallelStreamSize || size > budget) {
++      continue;
++    }
++    budget -= size;
++    streams.push_back(stream);
++  }
++
++  CPDF_FlateEncoder::EncodedStreams encoded;
++  const size_t cores = std::thread::hardware_concurrency() / 2;
++  const size_t threads =
++      std::min({streams.size(), kParallelStreamThreads, cores});
++  if (threads < 2) {
++    return encoded;
++  }
++
++  std::vector<DataVector<uint8_t>> results(streams.size());
++  std::atomic<size_t> next = 0;
++  auto encode = [&streams, &results, &next]() {
++    for (size_t i = next.fetch_add(1); i < streams.size();
++         i = next.fetch_add(1)) {
++      results[i] = FlateModule::Encode(streams[i]->GetInMemoryRawData());
++    }
++  };
++  std::vector<std::thread> workers;
++  for (size_t i = 1; i < threads; ++i) {
++    workers.emplace_back(encode);
++  }
++  encode();
++  for (std::thread& worker : workers) {
++    worker.join();
++  }
++  for (size_t i = 0; i < streams.size(); ++i) {
++    encoded.emplace(streams[i], std::move(results[i]));
++  }
++  return encoded;
++}
++
++class ScopedEncodedStreams {
++ public:
++  explicit ScopedEncodedStreams(CPDF_FlateEncoder::EncodedStreams* streams) {
++    CPDF_FlateEncoder::UseEncodedStreams(streams);
++  }
++  ~ScopedEncodedStreams() { CPDF_FlateEncoder::UseEncodedStreams(nullptr); }
++};
++
+ }  // namespace
+ 
+ CPDF_Creator::CPDF_Creator(CPDF_Document* doc,
+@@ -213,6 +279,9 @@ bool CPDF_Creator::WriteNewObjs() {
+     CPDF_FontSubsetter subsetter(document_);
+     font_obj_overrides = subsetter.GenerateObjectOverrides(new_obj_num_array_);
+   }
++  CPDF_FlateEncoder::EncodedStreams encoded_streams =
++      EncodeStreamsInParallel(document_, new_obj_num_array_);
++  ScopedEncodedStreams scoped_encoded_streams(&encoded_streams);
+   for (size_t i = cur_obj_num_; i < new_obj_num_array_.size(); ++i) {
+     uint32_t objnum = new_obj_num_array_[i];
+     RetainPtr<const CPDF_Object> obj = document_->GetIndirectObject(objnum);
+diff --git a/core/fpdfapi/parser/cpdf_flateencoder.cpp b/core/fpdfapi/parser/cpdf_flateencoder.cpp
+index 8d9ab97..144ecd8 100644
+--- a/core/fpdfapi/parser/cpdf_flateencoder.cpp
++++ b/core/fpdfapi/parser/cpdf_flateencoder.cpp
+@@ -6,6 +6,7 @@
+ 
+ #include "core/fpdfapi/parser/cpdf_flateencoder.h"
+ 
++#include <utility>
+ #include <variant>
+ 
+ #include "constants/stream_dict_common.h"
+@@ -19,6 +20,13 @@
+ #include "core/fxcrt/check.h"
+ #include "core/fxcrt/numerics/safe_conversions.h"
+ 
++CPDF_FlateEncoder::EncodedStreams* CPDF_FlateEncoder::encoded_streams_ =
++    nullptr;
++
++void CPDF_FlateEncoder::UseEncodedStreams(EncodedStreams* streams) {
++  encoded_streams_ = streams;
++}
++
+ CPDF_FlateEncoder::CPDF_FlateEncoder(RetainPtr<const CPDF_Stream> pStream,
+                                      bool bFlateEncode)
+     : acc_(pdfium::MakeRetain<CPDF_StreamAcc>(pStream)) {
+@@ -42,7 +50,18 @@ CPDF_FlateEncoder::CPDF_FlateEncoder(RetainPtr<const CPDF_Stream> pStream,
+     return;
+   }
+ 
+-  data_ = FlateModule::Encode(acc_->GetSpan());
++  DataVector<uint8_t> encoded;
++  if (encoded_streams_) {
++    auto it = encoded_streams_->find(pStream.Get());
++    if (it != encoded_streams_->end()) {
++      encoded = std::move(it->second);
++      encoded_streams_->erase(it);
++    }
++  }
++  if (encoded.empty()) {
++    encoded = FlateModule::Encode(acc_->GetSpan());
++  }
++  data_ = std::move(encoded);
+   CHECK(!GetSpan().empty());
+   cloned_dict_ = ToDictionary(pStream->GetDict()->Clone());
+   cloned_dict_->SetNewFor<CPDF_Number>(
+diff --git a/core/fpdfapi/parser/cpdf_flateencoder.h b/core/fpdfapi/parser/cpdf_flateencoder.h
+index 59b69f0..fb937c7 100644
+--- a/core/fpdfapi/parser/cpdf_flateencoder.h
++++ b/core/fpdfapi/parser/cpdf_flateencoder.h
+@@ -8,6 +8,7 @@
+ #define CORE_FPDFAPI_PARSER_CPDF_FLATEENCODER_H_
+ 
+ #include <stdint.h>
++#include <map>
+ #include <variant>
+ 
+ #include "core/fxcrt/data_vector.h"
+@@ -23,9 +24,13 @@ class IFX_ArchiveStream;
+ 
+ class CPDF_FlateEncoder {
+  public:
++  using EncodedStreams = std::map<const CPDF_Stream*, DataVector<uint8_t>>;
++
+   CPDF_FlateEncoder(RetainPtr<const CPDF_Stream> pStream, bool bFlateEncode);
+   ~CPDF_FlateEncoder();
+ 
++  static void UseEncodedStreams(EncodedStreams* streams);
++
+   void UpdateLength(size_t size);
+   bool WriteDictTo(IFX_ArchiveStream* archive,
+                    const CPDF_Encryptor* encryptor) const;
+@@ -48,6 +53,8 @@ class CPDF_FlateEncoder {
+   // Only one of these two pointers is valid at any time.
+   RetainPtr<const CPDF_Dictionary> dict_;
+   RetainPtr<CPDF_Dictionary> cloned_dict_;
++
++  static EncodedStreams* encoded_streams_;
+ };
+ 
+ #endif  // CORE_FPDFAPI_PARSER_CPDF_FLATEENCODER_H_
