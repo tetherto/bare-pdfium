@@ -66,6 +66,7 @@ jobs:
           platform: linux
           arch: x64
           flags: --debug --sanitize address ${{ steps.pdfium.outputs.flags }}
+      - run: bash scripts/leak-probe.sh
       - run: npm test
         env:
           LSAN_OPTIONS: suppressions=test/leaks.txt

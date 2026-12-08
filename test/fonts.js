@@ -1,4 +1,10 @@
-const test = require('brittle')
+const brittle = require('brittle')
+const os = require('bare-os')
+let probeIndex = -1
+const test = (...args) => {
+  probeIndex++
+  if (!os.hasEnv('FONTS_ONLY') || Number(os.getEnv('FONTS_ONLY')) === probeIndex) brittle(...args)
+}
 const fs = require('bare-fs')
 const path = require('bare-path')
 const pdfium = require('..')
