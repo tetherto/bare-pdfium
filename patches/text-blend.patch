@@ -1,0 +1,188 @@
+diff --git a/core/fxge/cfx_renderdevice.cpp b/core/fxge/cfx_renderdevice.cpp
+index c5a7d08..d691082 100644
+--- a/core/fxge/cfx_renderdevice.cpp
++++ b/core/fxge/cfx_renderdevice.cpp
+@@ -208,6 +208,61 @@ void NormalizeSrc(bool has_alpha,
+   }
+ }
+ 
++void NormalizeAlphaPixel(int src_value,
++                         const FX_BGRA_STRUCT<uint8_t>& bgra,
++                         pdfium::span<uint8_t, 4> dest,
++                         bool keep_transparent) {
++  const int src_alpha = CalcAlpha(TextGammaAdjust(src_value), bgra.alpha);
++  const uint8_t back_alpha = dest[3];
++  if (back_alpha == 0) {
++    if (src_alpha == 0 && keep_transparent) {
++      return;
++    }
++    dest[0] = bgra.blue;
++    dest[1] = bgra.green;
++    dest[2] = bgra.red;
++    dest[3] = static_cast<uint8_t>(src_alpha);
++    return;
++  }
++  if (src_alpha != 0) {
++    ApplyDestAlpha(back_alpha, src_alpha, bgra, dest);
++  }
++}
++
++void NormalizeAlphaRow(const uint8_t* src_scan,
++                       pdfium::span<uint8_t> dest_span,
++                       int count,
++                       bool has_left,
++                       int shift,
++                       const FX_BGRA_STRUCT<uint8_t>& bgra) {
++  uint8_t* dest = dest_span.first(static_cast<size_t>(count) * 4).data();
++  UNSAFE_TODO({
++    if (shift != 0) {
++      int src_value;
++      if (has_left) {
++        src_value = AverageRgb(src_scan - shift);
++      } else if (shift == 1) {
++        src_value = (src_scan[0] + src_scan[1]) / 3;
++      } else {
++        src_value = src_scan[0] / 3;
++      }
++      NormalizeAlphaPixel(src_value, bgra, pdfium::span<uint8_t, 4>(dest, 4u),
++                          /*keep_transparent=*/true);
++      src_scan += 3;
++      dest += 4;
++      --count;
++    }
++    src_scan -= shift;
++    for (int i = 0; i < count; ++i) {
++      NormalizeAlphaPixel(AverageRgb(src_scan), bgra,
++                          pdfium::span<uint8_t, 4>(dest, 4u),
++                          /*keep_transparent=*/false);
++      src_scan += 3;
++      dest += 4;
++    }
++  });
++}
++
+ void SetAlpha(bool has_alpha, pdfium::span<uint8_t> alpha) {
+   if (has_alpha) {
+     alpha[3] = 255;
+@@ -242,6 +297,12 @@ void DrawNormalTextHelper(const RetainPtr<CFX_DIBitmap>& bitmap,
+             .data();
+     auto dest_span = bitmap->GetWritableScanline(dest_row).subspan(
+         static_cast<size_t>(start_col * bytes_per_pixel));
++    if (normalize && has_alpha) {
++      const int shift = x_subpixel == 0 || x_subpixel == 1 ? x_subpixel : 2;
++      NormalizeAlphaRow(src_scan, dest_span, end_col - start_col,
++                        start_col > left, shift, bgra);
++      continue;
++    }
+     if (x_subpixel == 0) {
+       for (int col = start_col; col < end_col; ++col) {
+         if (normalize) {
+diff --git a/core/fxge/dib/cfx_scanlinecompositor.cpp b/core/fxge/dib/cfx_scanlinecompositor.cpp
+index 498f80a..137d453 100644
+--- a/core/fxge/dib/cfx_scanlinecompositor.cpp
++++ b/core/fxge/dib/cfx_scanlinecompositor.cpp
+@@ -7,6 +7,7 @@
+ #include "core/fxge/dib/cfx_scanlinecompositor.h"
+ 
+ #include <algorithm>
++#include <array>
+ 
+ #include "core/fxcrt/check.h"
+ #include "core/fxcrt/check_op.h"
+@@ -607,6 +608,64 @@ void CompositePixelBgra2BgraNoBlend(const FX_BGRA_STRUCT<uint8_t>& input,
+   output.alpha = dest_alpha;
+ }
+ 
++template <typename DestPixelStruct>
++void CompositeSpanBgra2BgraNoBlend(
++    pdfium::span<const FX_BGRA_STRUCT<uint8_t>> src_span,
++    pdfium::span<DestPixelStruct> dest_span) {
++  for (auto [input, output] : fxcrt::Zip(src_span, dest_span)) {
++    const uint8_t src_alpha =
++        CompositePixelBgra2BgraCommon(input, /*clip=*/255, output);
++    if (src_alpha == 255) {
++      // Fully opaque source: AlphaUnion() would be 255, the ratio 255, and
++      // AlphaMerge(..., 255) returns the source, so the general path in
++      // CompositePixelBgra2BgraNoBlend() reduces to a plain copy.
++      CopyPixelToOpaqueBgra(input, output);
++    } else if (src_alpha != 0) {
++      CompositePixelBgra2BgraNoBlend(input, src_alpha, output);
++    }
++  }
++}
++
++constexpr size_t kOpaqueBlock = 8;
++
++constexpr uint8_t DivideBy255(uint32_t value) {
++  return static_cast<uint8_t>((value + 1 + (value >> 8)) >> 8);
++}
++
++template <typename DestPixelStruct>
++bool IsOpaqueBlock(pdfium::span<DestPixelStruct, kOpaqueBlock> output) {
++  uint8_t alpha = 255;
++  for (const DestPixelStruct& pixel : output) {
++    alpha &= pixel.alpha;
++  }
++  return alpha == 255;
++}
++
++template <typename DestPixelStruct>
++void BlendBlockOntoOpaque(
++    pdfium::span<const FX_BGRA_STRUCT<uint8_t>, kOpaqueBlock> input,
++    pdfium::span<DestPixelStruct, kOpaqueBlock> output) {
++  uint8_t covered = 0;
++  for (const FX_BGRA_STRUCT<uint8_t>& pixel : input) {
++    covered |= pixel.alpha;
++  }
++  if (covered == 0) {
++    return;
++  }
++  std::array<DestPixelStruct, kOpaqueBlock> blended;
++  for (size_t i = 0; i < kOpaqueBlock; ++i) {
++    const uint32_t alpha = input[i].alpha;
++    const uint32_t rest = 255 - alpha;
++    blended[i].blue =
++        DivideBy255(output[i].blue * rest + input[i].blue * alpha);
++    blended[i].green =
++        DivideBy255(output[i].green * rest + input[i].green * alpha);
++    blended[i].red = DivideBy255(output[i].red * rest + input[i].red * alpha);
++    blended[i].alpha = 255;
++  }
++  fxcrt::Copy(blended, output);
++}
++
+ template <typename DestPixelStruct>
+ void CompositeRowBgra2Bgra(pdfium::span<const FX_BGRA_STRUCT<uint8_t>> src_span,
+                            pdfium::span<const uint8_t> clip_span,
+@@ -635,18 +694,21 @@ void CompositeRowBgra2Bgra(pdfium::span<const FX_BGRA_STRUCT<uint8_t>> src_span,
+       }
+       return;
+     }
+-    for (auto [input, output] : fxcrt::Zip(src_span, dest_span)) {
+-      const uint8_t src_alpha =
+-          CompositePixelBgra2BgraCommon(input, /*clip=*/255, output);
+-      if (src_alpha == 255) {
+-        // Fully opaque source: AlphaUnion() would be 255, the ratio 255, and
+-        // AlphaMerge(..., 255) returns the source, so the general path in
+-        // CompositePixelBgra2BgraNoBlend() reduces to a plain copy.
+-        CopyPixelToOpaqueBgra(input, output);
+-      } else if (src_alpha != 0) {
+-        CompositePixelBgra2BgraNoBlend(input, src_alpha, output);
++    const size_t count = src_span.size();
++    CHECK_LE(count, dest_span.size());
++    const size_t blocks = count - count % kOpaqueBlock;
++    for (size_t i = 0; i < blocks; i += kOpaqueBlock) {
++      auto input = src_span.subspan(i, kOpaqueBlock);
++      auto output = dest_span.subspan(i, kOpaqueBlock);
++      if (IsOpaqueBlock(output.template first<kOpaqueBlock>())) {
++        BlendBlockOntoOpaque(input.template first<kOpaqueBlock>(),
++                             output.template first<kOpaqueBlock>());
++      } else {
++        CompositeSpanBgra2BgraNoBlend(input, output);
+       }
+     }
++    CompositeSpanBgra2BgraNoBlend(src_span.subspan(blocks),
++                                  dest_span.subspan(blocks));
+     return;
+   }
+ 
