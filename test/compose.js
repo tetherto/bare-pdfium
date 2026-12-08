@@ -168,6 +168,41 @@ test('draw reuses an image passed as the same buffer', (t) => {
   t.ok(twice.byteLength < once.byteLength * 1.2, `${twice.byteLength} bytes vs ${once.byteLength}`)
 })
 
+test('draw decodes several PNG images in one call as it does one at a time', (t) => {
+  const images = [gradientPng(60, 40), noisyPng(50, 50), gradientPng(33, 71)]
+  const place = (image, i) => ({
+    type: 'image',
+    image,
+    x: 10 + i * 90,
+    y: 10,
+    width: 80,
+    height: 80
+  })
+  const together = pdfium.create()
+  together.addPage({ width: 300, height: 120 })
+  together.draw(0, images.map(place))
+  const apart = pdfium.create()
+  apart.addPage({ width: 300, height: 120 })
+  images.forEach((image, i) => apart.draw(0, [place(image, i)]))
+  t.ok(together.render(0).data.equals(apart.render(0).data))
+  together.close()
+  apart.close()
+})
+
+test('a PNG with bytes after its end draws like the same PNG without them', (t) => {
+  const clean = noisyPng(40, 30)
+  const padded = Buffer.concat([clean, Buffer.from('bytes after IEND')])
+  const drawn = (image) => {
+    const doc = pdfium.create()
+    doc.addPage({ width: 100, height: 100 })
+    doc.draw(0, [{ type: 'image', image, x: 10, y: 10, width: 80, height: 60 }])
+    const { data } = doc.render(0)
+    doc.close()
+    return data
+  }
+  t.ok(drawn(clean).equals(drawn(padded)))
+})
+
 test('opaque images have no soft mask and translucent ones keep it', (t) => {
   t.is(count(pdfium.compose([{ type: 'image', data: noisyPng(40, 40) }]), /\/SMask/g), 0)
   t.is(count(pdfium.compose([{ type: 'image', data: noisyPng(40, 40, 128) }]), /\/SMask/g), 1)
