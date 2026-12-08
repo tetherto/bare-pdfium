@@ -1,0 +1,48 @@
+diff --git a/core/fpdfapi/page/cpdf_pageimagecache.cpp b/core/fpdfapi/page/cpdf_pageimagecache.cpp
+index abe248e..f451fff 100644
+--- a/core/fpdfapi/page/cpdf_pageimagecache.cpp
++++ b/core/fpdfapi/page/cpdf_pageimagecache.cpp
+@@ -274,6 +274,15 @@ CPDF_DIB::LoadState CPDF_PageImageCache::Entry::StartGetCachedBitmap(
+     bool bLoadMask,
+     const CFX_Size& max_size_required) {
+   if (cached_bitmap_ && IsCacheValid(max_size_required)) {
++    if (realize_on_reuse_) {
++      realize_on_reuse_ = false;
++      RetainPtr<CFX_DIBBase> realized =
++          MakeCachedImage(cached_bitmap_, /*realize_hint=*/true);
++      if (realized) {
++        cached_bitmap_ = std::move(realized);
++        CalcSize();
++      }
++    }
+     cur_bitmap_ = cached_bitmap_;
+     cur_mask_ = cached_mask_;
+     return CPDF_DIB::LoadState::kSuccess;
+@@ -319,12 +328,9 @@ void CPDF_PageImageCache::Entry::ContinueGetCachedBitmap(
+   matte_color_ = cur_bitmap_.AsRaw<CPDF_DIB>()->GetMatteColor();
+   cur_mask_ = cur_bitmap_.AsRaw<CPDF_DIB>()->DetachMask();
+   time_count_ = pPageImageCache->GetTimeCount();
+-  if (cur_bitmap_->GetPitch() * cur_bitmap_->GetHeight() < kHugeImageSize) {
+-    cached_bitmap_ = MakeCachedImage(cur_bitmap_, /*realize_hint=*/true);
+-    cur_bitmap_.Reset();
+-  } else {
+-    cached_bitmap_ = MakeCachedImage(cur_bitmap_, /*realize_hint=*/false);
+-  }
++  realize_on_reuse_ =
++      cur_bitmap_->GetPitch() * cur_bitmap_->GetHeight() < kHugeImageSize;
++  cached_bitmap_ = MakeCachedImage(cur_bitmap_, /*realize_hint=*/false);
+   if (cur_mask_) {
+     cached_mask_ = MakeCachedImage(cur_mask_, /*realize_hint=*/true);
+     cur_mask_.Reset();
+diff --git a/core/fpdfapi/page/cpdf_pageimagecache.h b/core/fpdfapi/page/cpdf_pageimagecache.h
+index eb06742..a4ef8a6 100644
+--- a/core/fpdfapi/page/cpdf_pageimagecache.h
++++ b/core/fpdfapi/page/cpdf_pageimagecache.h
+@@ -91,6 +91,7 @@ class CPDF_PageImageCache {
+     RetainPtr<CFX_DIBBase> cached_bitmap_;
+     RetainPtr<CFX_DIBBase> cached_mask_;
+     bool cached_set_max_size_required_ = false;
++    bool realize_on_reuse_ = false;
+   };
+ 
+   void ClearImageCacheEntry(const CPDF_Stream* pStream);

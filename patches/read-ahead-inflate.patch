@@ -1,0 +1,228 @@
+diff --git a/core/fxcodec/flate/flatemodule.cpp b/core/fxcodec/flate/flatemodule.cpp
+index d6022e1..b1b55bf 100644
+--- a/core/fxcodec/flate/flatemodule.cpp
++++ b/core/fxcodec/flate/flatemodule.cpp
+@@ -9,9 +9,13 @@
+ #include <stddef.h>
+ 
+ #include <algorithm>
++#include <array>
++#include <condition_variable>
+ #include <limits>
+ #include <memory>
++#include <mutex>
+ #include <optional>
++#include <thread>
+ #include <utility>
+ #include <vector>
+ 
+@@ -584,13 +588,35 @@ class FlateScanlineDecoder : public ScanlineDecoder {
+ 
+  private:
+   static constexpr size_t kRowBufferSize = 65536;
++  static constexpr size_t kAheadBuffers = 3;
++  static constexpr uint64_t kAheadMinSize = 256 * 1024;
++
++  struct Ahead {
++    std::mutex mutex;
++    std::condition_variable changed;
++    std::thread thread;
++    std::array<DataVector<uint8_t>, kAheadBuffers> buffers;
++    std::array<size_t, kAheadBuffers> sizes = {};
++    uint64_t rows = 0;
++    uint64_t produced = 0;
++    uint64_t released = 0;
++    bool holding = false;
++    bool busy = false;
++    bool done = false;
++    bool stop = false;
++  };
++
++  bool StartAhead();
++  void StopAhead();
++  void RunAhead();
++  bool NextAheadRows();
+ 
+   size_t row_size_ = 0;
+   uint64_t rows_total_ = 0;
+   uint64_t rows_unread_ = 0;
+   DataVector<uint8_t> row_buffer_;
+-  size_t row_buffer_pos_ = 0;
+-  size_t row_buffer_end_ = 0;
++  pdfium::raw_span<const uint8_t> rows_;
++  std::unique_ptr<Ahead> ahead_;
+ };
+ 
+ FlateScanlineDecoder::FlateScanlineDecoder(pdfium::span<const uint8_t> src_span,
+@@ -611,11 +637,13 @@ FlateScanlineDecoder::FlateScanlineDecoder(pdfium::span<const uint8_t> src_span,
+ }
+ 
+ FlateScanlineDecoder::~FlateScanlineDecoder() {
++  StopAhead();
+   // Span in superclass can't outlive our buffer.
+   last_scanline_ = pdfium::span<uint8_t>();
+ }
+ 
+ bool FlateScanlineDecoder::Rewind() {
++  StopAhead();
+   flate_.reset(FlateInit());
+   if (!flate_) {
+     return false;
+@@ -623,46 +651,124 @@ bool FlateScanlineDecoder::Rewind() {
+ 
+   FlateInput(flate_.get(), src_buf_);
+   rows_unread_ = rows_total_;
+-  row_buffer_pos_ = 0;
+-  row_buffer_end_ = 0;
++  rows_ = {};
+   return true;
+ }
+ 
+ void FlateScanlineDecoder::SetRowsToRead(size_t row_size) {
++  StopAhead();
+   row_size_ = row_size;
+   rows_total_ = row_size > 0 && output_height_ > 0
+                     ? static_cast<uint64_t>(output_height_)
+                     : 0;
+   rows_unread_ = rows_total_;
+-  row_buffer_pos_ = 0;
+-  row_buffer_end_ = 0;
++  rows_ = {};
++}
++
++bool FlateScanlineDecoder::StartAhead() {
++  if (rows_unread_ * row_size_ < kAheadMinSize ||
++      std::thread::hardware_concurrency() < 2) {
++    return false;
++  }
++  ahead_ = std::make_unique<Ahead>();
++  const size_t size = (kRowBufferSize / row_size_) * row_size_;
++  for (DataVector<uint8_t>& buffer : ahead_->buffers) {
++    buffer.resize(size);
++  }
++  ahead_->rows = rows_unread_;
++  rows_unread_ = 0;
++  ahead_->thread = std::thread([this]() { RunAhead(); });
++  return true;
++}
++
++void FlateScanlineDecoder::StopAhead() {
++  if (!ahead_) {
++    return;
++  }
++  {
++    std::lock_guard<std::mutex> lock(ahead_->mutex);
++    ahead_->stop = true;
++  }
++  ahead_->changed.notify_all();
++  ahead_->thread.join();
++  ahead_.reset();
++  rows_ = {};
++}
++
++void FlateScanlineDecoder::RunAhead() {
++  Ahead* ahead = ahead_.get();
++  const uint64_t rows_per_buffer = kRowBufferSize / row_size_;
++  std::unique_lock<std::mutex> lock(ahead->mutex);
++  while (!ahead->stop && ahead->rows > 0) {
++    if (ahead->produced - ahead->released >= kAheadBuffers) {
++      ahead->changed.wait(lock);
++      continue;
++    }
++    const size_t slot = ahead->produced % kAheadBuffers;
++    const uint64_t rows = std::min(ahead->rows, rows_per_buffer);
++    const size_t size = static_cast<size_t>(rows) * row_size_;
++    ahead->busy = true;
++    lock.unlock();
++    FlateOutput(flate_.get(), pdfium::span(ahead->buffers[slot]).first(size));
++    lock.lock();
++    ahead->busy = false;
++    ahead->sizes[slot] = size;
++    ahead->rows -= rows;
++    ++ahead->produced;
++    ahead->changed.notify_all();
++  }
++  ahead->done = true;
++  ahead->changed.notify_all();
++}
++
++bool FlateScanlineDecoder::NextAheadRows() {
++  Ahead* ahead = ahead_.get();
++  std::unique_lock<std::mutex> lock(ahead->mutex);
++  if (ahead->holding) {
++    ahead->holding = false;
++    ++ahead->released;
++    ahead->changed.notify_all();
++  }
++  ahead->changed.wait(lock, [ahead]() {
++    return ahead->done || ahead->produced > ahead->released;
++  });
++  if (ahead->produced == ahead->released) {
++    return false;
++  }
++  const size_t slot = ahead->released % kAheadBuffers;
++  ahead->holding = true;
++  rows_ = pdfium::span(ahead->buffers[slot]).first(ahead->sizes[slot]);
++  return true;
+ }
+ 
+ void FlateScanlineDecoder::ReadRow(pdfium::span<uint8_t> dest_span) {
+-  if (row_buffer_pos_ == row_buffer_end_ && row_size_ > 0 &&
+-      dest_span.size() == row_size_) {
++  if (rows_.empty() && row_size_ > 0 && dest_span.size() == row_size_) {
++    if (ahead_ && !NextAheadRows()) {
++      StopAhead();
++    }
+     const uint64_t rows = std::min<uint64_t>(rows_unread_,
+                                              kRowBufferSize / row_size_);
+-    if (rows > 1) {
+-      const size_t size = static_cast<size_t>(rows) * row_size_;
+-      if (row_buffer_.size() < size) {
+-        row_buffer_.resize(size);
++    if (rows_.empty() && rows > 1) {
++      if (StartAhead()) {
++        NextAheadRows();
++      } else {
++        const size_t size = static_cast<size_t>(rows) * row_size_;
++        if (row_buffer_.size() < size) {
++          row_buffer_.resize(size);
++        }
++        FlateOutput(flate_.get(), pdfium::span(row_buffer_).first(size));
++        rows_unread_ -= rows;
++        rows_ = pdfium::span(row_buffer_).first(size);
+       }
+-      FlateOutput(flate_.get(), pdfium::span(row_buffer_).first(size));
+-      rows_unread_ -= rows;
+-      row_buffer_pos_ = 0;
+-      row_buffer_end_ = size;
+     }
+   }
+-  if (row_buffer_end_ - row_buffer_pos_ >= dest_span.size() &&
+-      row_buffer_pos_ != row_buffer_end_) {
+-    fxcrt::Copy(
+-        pdfium::span(row_buffer_).subspan(row_buffer_pos_, dest_span.size()),
+-        dest_span);
+-    row_buffer_pos_ += dest_span.size();
++  if (rows_.size() >= dest_span.size() && !rows_.empty()) {
++    fxcrt::Copy(rows_.first(dest_span.size()), dest_span);
++    rows_ = rows_.subspan(dest_span.size());
+     return;
+   }
+-  CHECK_EQ(row_buffer_pos_, row_buffer_end_);
++  CHECK(rows_.empty());
++  StopAhead();
+   if (rows_unread_ > 0) {
+     --rows_unread_;
+   }
+@@ -675,6 +781,11 @@ pdfium::span<uint8_t> FlateScanlineDecoder::GetNextLine() {
+ }
+ 
+ uint32_t FlateScanlineDecoder::GetSrcOffset() {
++  if (!ahead_) {
++    return FlateGetPossiblyTruncatedTotalIn(flate_.get());
++  }
++  std::unique_lock<std::mutex> lock(ahead_->mutex);
++  ahead_->changed.wait(lock, [this]() { return !ahead_->busy; });
+   return FlateGetPossiblyTruncatedTotalIn(flate_.get());
+ }
+ 
