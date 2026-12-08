@@ -1,0 +1,26 @@
+diff --git a/core/fpdfapi/parser/cpdf_syntax_parser.cpp b/core/fpdfapi/parser/cpdf_syntax_parser.cpp
+index f11d1ca..abd1229 100644
+--- a/core/fpdfapi/parser/cpdf_syntax_parser.cpp
++++ b/core/fpdfapi/parser/cpdf_syntax_parser.cpp
+@@ -871,19 +871,8 @@ RetainPtr<CPDF_Stream> CPDF_SyntaxParser::ReadStream(
+ 
+   RetainPtr<CPDF_Stream> stream;
+   if (substream) {
+-    // It is unclear from CPDF_SyntaxParser's perspective what object
+-    // `substream` is ultimately holding references to. To avoid unexpectedly
+-    // changing object lifetimes by handing `substream` to `stream`, make a
+-    // copy of the data here.
+-    auto data = FixedSizeDataVector<uint8_t>::Uninit(substream->GetSize());
+-    bool did_read = substream->ReadBlockAtOffset(data.span(), 0);
+-    CHECK(did_read);
+-    auto data_as_stream =
+-        pdfium::MakeRetain<CFX_ReadOnlyFixedSizeDataVectorStream>(
+-            std::move(data));
+-
+-    stream = pdfium::MakeRetain<CPDF_Stream>(std::move(data_as_stream),
+-                                             std::move(dict));
++    stream =
++        pdfium::MakeRetain<CPDF_Stream>(std::move(substream), std::move(dict));
+   } else {
+     DCHECK(!len);
+     stream = pdfium::MakeRetain<CPDF_Stream>(std::move(dict));
