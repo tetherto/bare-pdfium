@@ -88,7 +88,7 @@ index 5966d14..aef7e02 100644
 +  return key;
 +}
 +
-+}  // namespace
++}
 +
  CPDF_DocPageData::~CPDF_DocPageData() {
    for (auto& it : image_map_) {
