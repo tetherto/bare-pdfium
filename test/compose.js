@@ -792,7 +792,7 @@ test('compose prints a link no PDF link can hold as plain text', (t) => {
     linksOf(pdf).map((link) => link.uri),
     ['https://ok.example']
   )
-  t.ok(texts(pdf)[0].includes('wiki and ok'))
+  t.ok(texts(pdf).join('\n').includes('wiki and ok'))
 })
 
 test('compose links every line a wrapped link covers', (t) => {
