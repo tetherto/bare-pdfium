@@ -132,6 +132,9 @@ typedef struct {
   bool whole_fonts;
   struct bare_pdfium_image_s *images;
   size_t image_count;
+  FPDF_PAGE page;
+  FPDF_TEXTPAGE text_page;
+  int page_index;
   js_env_t *env;
   js_deferred_teardown_t *teardown;
   uint32_t pending;
@@ -243,7 +246,37 @@ bare_pdfium__trylock(void) {
 }
 
 static void
+bare_pdfium__drop_page(bare_pdfium_doc_t *handle) {
+  if (handle->text_page) {
+    FPDFText_ClosePage(handle->text_page);
+    handle->text_page = NULL;
+  }
+  if (handle->page) {
+    FPDF_ClosePage(handle->page);
+    handle->page = NULL;
+  }
+}
+
+static FPDF_PAGE
+bare_pdfium__page(bare_pdfium_doc_t *handle, int page_index) {
+  if (handle->page && handle->page_index == page_index) return handle->page;
+  FPDF_PAGE page = FPDF_LoadPage(handle->doc, page_index);
+  if (page == NULL) return NULL;
+  bare_pdfium__drop_page(handle);
+  handle->page = page;
+  handle->page_index = page_index;
+  return page;
+}
+
+static FPDF_TEXTPAGE
+bare_pdfium__text_page(bare_pdfium_doc_t *handle, FPDF_PAGE page) {
+  if (handle->text_page == NULL) handle->text_page = FPDFText_LoadPage(page);
+  return handle->text_page;
+}
+
+static void
 bare_pdfium__release(bare_pdfium_doc_t *handle) {
+  bare_pdfium__drop_page(handle);
   bare_pdfium__close_fonts(handle);
   bare_pdfium__close_images(handle);
   if (handle->doc) {
@@ -525,10 +558,10 @@ bare_pdfium__need_to_pause(IFSDK_PAUSE *pause) {
 }
 
 static const char *
-bare_pdfium__render_page(FPDF_DOCUMENT doc, int page_index, double scale, const bare_pdfium_region_t *region, uint8_t *abort, bare_pdfium_raster_t *result) {
+bare_pdfium__render_page(bare_pdfium_doc_t *handle, int page_index, double scale, const bare_pdfium_region_t *region, uint8_t *abort, bare_pdfium_raster_t *result) {
   if (abort && __atomic_load_n(abort, __ATOMIC_RELAXED)) return BARE_PDFIUM_E_ABORTED;
 
-  FPDF_PAGE page = FPDF_LoadPage(doc, page_index);
+  FPDF_PAGE page = bare_pdfium__page(handle, page_index);
   if (page == NULL) return BARE_PDFIUM_E_PAGE;
 
   // PDF user-space units are points (1/72"); scale maps them to device pixels.
@@ -545,7 +578,6 @@ bare_pdfium__render_page(FPDF_DOCUMENT doc, int page_index, double scale, const 
   }
 
   if (width > BARE_PDFIUM_MAX_DIM || height > BARE_PDFIUM_MAX_DIM || width * height > BARE_PDFIUM_MAX_PIXELS || full_width > INT32_MAX / 2 || full_height > INT32_MAX / 2 || fabs(start_x) > INT32_MAX / 2 || fabs(start_y) > INT32_MAX / 2) {
-    FPDF_ClosePage(page);
     return BARE_PDFIUM_E_LIMIT;
   }
 
@@ -554,7 +586,6 @@ bare_pdfium__render_page(FPDF_DOCUMENT doc, int page_index, double scale, const 
   FPDF_BITMAP bitmap = rgba ? FPDFBitmap_CreateEx((int) width, (int) height, FPDFBitmap_BGRA, rgba, stride) : NULL;
   if (bitmap == NULL) {
     free(rgba);
-    FPDF_ClosePage(page);
     return BARE_PDFIUM_E_MEMORY;
   }
 
@@ -574,7 +605,7 @@ bare_pdfium__render_page(FPDF_DOCUMENT doc, int page_index, double scale, const 
     FPDF_RenderPageBitmap(bitmap, page, (int) start_x, (int) start_y, (int) full_width, (int) full_height, 0, flags);
   }
 
-  FPDF_ClosePage(page);
+  bare_pdfium__drop_page(handle);
   FPDFBitmap_Destroy(bitmap);
 
   if (aborted) {
@@ -609,15 +640,12 @@ bare_pdfium__region(js_env_t *env, js_value_t *value) {
 }
 
 static const char *
-bare_pdfium__page_text(FPDF_DOCUMENT doc, int page_index, bool clip, unsigned short **text, size_t *units) {
-  FPDF_PAGE page = FPDF_LoadPage(doc, page_index);
+bare_pdfium__page_text(bare_pdfium_doc_t *handle, int page_index, bool clip, unsigned short **text, size_t *units) {
+  FPDF_PAGE page = bare_pdfium__page(handle, page_index);
   if (page == NULL) return BARE_PDFIUM_E_PAGE;
 
-  FPDF_TEXTPAGE text_page = FPDFText_LoadPage(page);
-  if (text_page == NULL) {
-    FPDF_ClosePage(page);
-    return BARE_PDFIUM_E_TEXT_PAGE;
-  }
+  FPDF_TEXTPAGE text_page = bare_pdfium__text_page(handle, page);
+  if (text_page == NULL) return BARE_PDFIUM_E_TEXT_PAGE;
 
   *text = NULL;
   *units = 0;
@@ -641,9 +669,6 @@ bare_pdfium__page_text(FPDF_DOCUMENT doc, int page_index, bool clip, unsigned sh
       *units = written > 0 ? (size_t) (written - 1) : 0;
     }
   }
-
-  FPDFText_ClosePage(text_page);
-  FPDF_ClosePage(page);
 
   return NULL;
 }
@@ -981,7 +1006,7 @@ bare_pdfium_page_flags(js_env_t *env, js_callback_info_t *info) {
 
   bare_pdfium__lock();
 
-  FPDF_PAGE page = FPDF_LoadPage(handle->doc, (int) page_index);
+  FPDF_PAGE page = bare_pdfium__page(handle, (int) page_index);
   if (page == NULL) {
     bare_pdfium__unlock();
     bare_pdfium__throw(env, BARE_PDFIUM_E_PAGE);
@@ -990,8 +1015,6 @@ bare_pdfium_page_flags(js_env_t *env, js_callback_info_t *info) {
 
   bare_pdfium_flags_t flags = {.page_area = FPDF_GetPageWidth(page) * FPDF_GetPageHeight(page)};
   bare_pdfium__visit_page(page, bare_pdfium__flag_object, &flags);
-
-  FPDF_ClosePage(page);
 
   bare_pdfium__unlock();
 
@@ -1029,7 +1052,7 @@ bare_pdfium_render(js_env_t *env, js_callback_info_t *info) {
 
   bare_pdfium_raster_t raster;
   bare_pdfium__lock();
-  const char *error = bare_pdfium__render_page(handle->doc, (int) page_index, scale, &region, NULL, &raster);
+  const char *error = bare_pdfium__render_page(handle, (int) page_index, scale, &region, NULL, &raster);
   bare_pdfium__unlock();
 
   if (error) {
@@ -1109,7 +1132,7 @@ bare_pdfium_image_bounds(js_env_t *env, js_callback_info_t *info) {
 
   bare_pdfium__lock();
 
-  FPDF_PAGE page = FPDF_LoadPage(handle->doc, (int) page_index);
+  FPDF_PAGE page = bare_pdfium__page(handle, (int) page_index);
   if (page == NULL) {
     bare_pdfium__unlock();
     bare_pdfium__throw(env, BARE_PDFIUM_E_PAGE);
@@ -1123,8 +1146,6 @@ bare_pdfium_image_bounds(js_env_t *env, js_callback_info_t *info) {
     const bare_pdfium_box_t *box = &found.boxes[i];
     if (bare_pdfium__drawn_image(box)) found.boxes[count++] = *box;
   }
-
-  FPDF_ClosePage(page);
 
   bare_pdfium__unlock();
 
@@ -1169,7 +1190,7 @@ bare_pdfium_extract_images(js_env_t *env, js_callback_info_t *info) {
 
   bare_pdfium__lock();
 
-  FPDF_PAGE page = FPDF_LoadPage(handle->doc, (int) page_index);
+  FPDF_PAGE page = bare_pdfium__page(handle, (int) page_index);
   if (page == NULL) {
     bare_pdfium__unlock();
     bare_pdfium__throw(env, BARE_PDFIUM_E_PAGE);
@@ -1221,7 +1242,7 @@ bare_pdfium_extract_images(js_env_t *env, js_callback_info_t *info) {
 
   free(found.objects);
   free(found.boxes);
-  FPDF_ClosePage(page);
+  bare_pdfium__drop_page(handle);
 
   bare_pdfium__unlock();
 
@@ -1278,7 +1299,7 @@ bare_pdfium_extract_text(js_env_t *env, js_callback_info_t *info) {
   unsigned short *text;
   size_t units;
   bare_pdfium__lock();
-  const char *error = bare_pdfium__page_text(handle->doc, (int) page_index, clip, &text, &units);
+  const char *error = bare_pdfium__page_text(handle, (int) page_index, clip, &text, &units);
   bare_pdfium__unlock();
 
   if (error) {
@@ -1350,7 +1371,7 @@ bare_pdfium__text_work(uv_work_t *req) {
   bare_pdfium_job_t *job = (bare_pdfium_job_t *) req->data;
   bare_pdfium__lock();
   job->error = job->handle->doc
-                 ? bare_pdfium__page_text(job->handle->doc, job->page_index, job->clip, &job->text, &job->units)
+                 ? bare_pdfium__page_text(job->handle, job->page_index, job->clip, &job->text, &job->units)
                  : BARE_PDFIUM_E_CLOSED;
   bare_pdfium__unlock();
 }
@@ -1412,7 +1433,7 @@ bare_pdfium__render_work(uv_work_t *req) {
   bare_pdfium_job_t *job = (bare_pdfium_job_t *) req->data;
   bare_pdfium__lock();
   job->error = job->handle->doc
-                 ? bare_pdfium__render_page(job->handle->doc, job->page_index, job->scale, &job->region, job->abort, &job->raster)
+                 ? bare_pdfium__render_page(job->handle, job->page_index, job->scale, &job->region, job->abort, &job->raster)
                  : BARE_PDFIUM_E_CLOSED;
   bare_pdfium__unlock();
 }
@@ -1590,8 +1611,11 @@ bare_pdfium__rotate_pages(FPDF_DOCUMENT doc, const int *pages, size_t len, int t
   bare_pdfium_seen_t seen;
   if (!bare_pdfium__seen_init(&seen, len)) return BARE_PDFIUM_E_MEMORY;
   const char *error = NULL;
+  FPDF_PAGE previous = NULL;
   for (size_t i = 0; i < len && error == NULL; i++) {
     FPDF_PAGE page = FPDF_LoadPage(doc, pages[i]);
+    if (previous) FPDF_ClosePage(previous);
+    previous = page;
     if (page == NULL) {
       error = BARE_PDFIUM_E_PAGE;
       break;
@@ -1599,8 +1623,8 @@ bare_pdfium__rotate_pages(FPDF_DOCUMENT doc, const int *pages, size_t len, int t
     if (bare_pdfium__seen_add(&seen, FPDFPage_GetObjectNumber(page))) {
       FPDFPage_SetRotation(page, ((FPDFPage_GetRotation(page) + turns) % 4 + 4) % 4);
     }
-    FPDF_ClosePage(page);
   }
+  if (previous) FPDF_ClosePage(previous);
   free(seen.slots);
   return error;
 }
@@ -1720,8 +1744,11 @@ bare_pdfium__watermark_pages(FPDF_DOCUMENT doc, const int *pages, size_t len, co
   }
 
   const char *error = NULL;
+  FPDF_PAGE previous = NULL;
   for (size_t i = 0; i < len && error == NULL; i++) {
     FPDF_PAGE page = FPDF_LoadPage(doc, pages[i]);
+    if (previous) FPDF_ClosePage(previous);
+    previous = page;
     if (page == NULL) {
       error = BARE_PDFIUM_E_PAGE;
       break;
@@ -1729,8 +1756,8 @@ bare_pdfium__watermark_pages(FPDF_DOCUMENT doc, const int *pages, size_t len, co
     if (bare_pdfium__seen_add(&seen, FPDFPage_GetObjectNumber(page))) {
       error = bare_pdfium__stamp(doc, page, font, text, size, angle, color, under);
     }
-    FPDF_ClosePage(page);
   }
+  if (previous) FPDF_ClosePage(previous);
 
   free(seen.slots);
   if (font) FPDFFont_Close(font);
@@ -1814,8 +1841,11 @@ bare_pdfium__walk_widgets(FPDF_DOCUMENT doc, bare_pdfium_form_walk_t *walk, bare
   const char *error = NULL;
   int count = FPDF_GetPageCount(doc);
 
+  FPDF_PAGE previous = NULL;
   for (int i = 0; i < count && error == NULL; i++) {
     FPDF_PAGE page = FPDF_LoadPage(doc, i);
+    if (previous) FPDF_ClosePage(previous);
+    previous = page;
     if (page == NULL) {
       error = BARE_PDFIUM_E_PAGE;
       break;
@@ -1837,8 +1867,8 @@ bare_pdfium__walk_widgets(FPDF_DOCUMENT doc, bare_pdfium_form_walk_t *walk, bare
     }
 
     FORM_OnBeforeClosePage(page, walk->form);
-    FPDF_ClosePage(page);
   }
+  if (previous) FPDF_ClosePage(previous);
 
   FPDFDOC_ExitFormFillEnvironment(walk->form);
 
@@ -2352,6 +2382,7 @@ bare_pdfium__run_edit(bare_pdfium_edit_job_t *job) {
   if (job->handle->doc == NULL || (job->source && job->source->doc == NULL)) {
     job->error = BARE_PDFIUM_E_CLOSED;
   } else {
+    if (job->work != bare_pdfium__save_work) bare_pdfium__drop_page(job->handle);
     job->error = job->work(job);
   }
   bare_pdfium__unlock();
@@ -2809,14 +2840,20 @@ bare_pdfium__move_setup(js_env_t *env, js_value_t **argv, bare_pdfium_edit_job_t
 
 static const char *
 bare_pdfium__flatten_work(bare_pdfium_edit_job_t *job) {
-  for (size_t i = 0; i < job->pages_len; i++) {
+  const char *error = NULL;
+  FPDF_PAGE previous = NULL;
+  for (size_t i = 0; i < job->pages_len && error == NULL; i++) {
     FPDF_PAGE page = FPDF_LoadPage(job->handle->doc, job->pages[i]);
-    if (page == NULL) return BARE_PDFIUM_E_PAGE;
-    int result = FPDFPage_Flatten(page, FLAT_NORMALDISPLAY);
-    FPDF_ClosePage(page);
-    if (result == FLATTEN_FAIL) return BARE_PDFIUM_E_FLATTEN;
+    if (previous) FPDF_ClosePage(previous);
+    previous = page;
+    if (page == NULL) {
+      error = BARE_PDFIUM_E_PAGE;
+    } else if (FPDFPage_Flatten(page, FLAT_NORMALDISPLAY) == FLATTEN_FAIL) {
+      error = BARE_PDFIUM_E_FLATTEN;
+    }
   }
-  return NULL;
+  if (previous) FPDF_ClosePage(previous);
+  return error;
 }
 
 static void
@@ -2870,6 +2907,7 @@ bare_pdfium_new_page(js_env_t *env, js_callback_info_t *info) {
   assert(err == 0);
 
   bare_pdfium__lock();
+  bare_pdfium__drop_page(handle);
   FPDF_PAGE page = FPDFPage_New(handle->doc, index, width, height);
   if (page) FPDF_ClosePage(page);
   bare_pdfium__unlock();
@@ -3171,9 +3209,8 @@ bare_pdfium_page_rotation(js_env_t *env, js_callback_info_t *info) {
   assert(err == 0);
 
   bare_pdfium__lock();
-  FPDF_PAGE page = FPDF_LoadPage(handle->doc, page_index);
+  FPDF_PAGE page = bare_pdfium__page(handle, page_index);
   int turns = page ? FPDFPage_GetRotation(page) : -1;
-  if (page) FPDF_ClosePage(page);
   bare_pdfium__unlock();
   if (turns < 0) {
     bare_pdfium__throw(env, BARE_PDFIUM_E_PAGE);
@@ -3196,10 +3233,9 @@ bare_pdfium_page_box(js_env_t *env, js_callback_info_t *info) {
   assert(err == 0);
 
   bare_pdfium__lock();
-  FPDF_PAGE page = FPDF_LoadPage(handle->doc, page_index);
+  FPDF_PAGE page = bare_pdfium__page(handle, page_index);
   FS_RECTF rect;
   bool found = page && FPDF_GetPageBoundingBox(page, &rect);
-  if (page) FPDF_ClosePage(page);
   bare_pdfium__unlock();
   if (!found) {
     bare_pdfium__throw(env, BARE_PDFIUM_E_PAGE);
@@ -3313,7 +3349,7 @@ bare_pdfium_links(js_env_t *env, js_callback_info_t *info) {
   assert(err == 0);
 
   bare_pdfium__lock();
-  FPDF_PAGE page = FPDF_LoadPage(handle->doc, page_index);
+  FPDF_PAGE page = bare_pdfium__page(handle, page_index);
   if (page == NULL) {
     bare_pdfium__unlock();
     bare_pdfium__throw(env, BARE_PDFIUM_E_PAGE);
@@ -3345,7 +3381,6 @@ bare_pdfium_links(js_env_t *env, js_callback_info_t *info) {
       .page = bare_pdfium__dest_page(handle->doc, FPDFLink_GetDest(handle->doc, link), action),
     };
   }
-  FPDF_ClosePage(page);
   bare_pdfium__unlock();
 
   js_value_t *result;
@@ -3469,8 +3504,8 @@ bare_pdfium_find_text(js_env_t *env, js_callback_info_t *info) {
   bare_pdfium_hits_t hits = {0};
   const char *error = NULL;
   bare_pdfium__lock();
-  FPDF_PAGE page = FPDF_LoadPage(handle->doc, page_index);
-  FPDF_TEXTPAGE text_page = page ? FPDFText_LoadPage(page) : NULL;
+  FPDF_PAGE page = bare_pdfium__page(handle, page_index);
+  FPDF_TEXTPAGE text_page = page ? bare_pdfium__text_page(handle, page) : NULL;
   FPDF_SCHHANDLE search = text_page ? FPDFText_FindStart(text_page, (FPDF_WIDESTRING) query, flags, 0) : NULL;
   if (search == NULL) {
     error = page == NULL ? BARE_PDFIUM_E_PAGE : BARE_PDFIUM_E_SEARCH;
@@ -3483,8 +3518,6 @@ bare_pdfium_find_text(js_env_t *env, js_callback_info_t *info) {
     }
     FPDFText_FindClose(search);
   }
-  if (text_page) FPDFText_ClosePage(text_page);
-  if (page) FPDF_ClosePage(page);
   bare_pdfium__unlock();
   free(query);
 
@@ -3509,8 +3542,8 @@ bare_pdfium_text_spans(js_env_t *env, js_callback_info_t *info) {
   bare_pdfium_hits_t hits = {0};
   const char *error = NULL;
   bare_pdfium__lock();
-  FPDF_PAGE page = FPDF_LoadPage(handle->doc, page_index);
-  FPDF_TEXTPAGE text_page = page ? FPDFText_LoadPage(page) : NULL;
+  FPDF_PAGE page = bare_pdfium__page(handle, page_index);
+  FPDF_TEXTPAGE text_page = page ? bare_pdfium__text_page(handle, page) : NULL;
   if (text_page == NULL) {
     error = BARE_PDFIUM_E_PAGE;
   } else {
@@ -3537,8 +3570,6 @@ bare_pdfium_text_spans(js_env_t *env, js_callback_info_t *info) {
       hits.hits[hits.hit_count++] = (bare_pdfium_hit_t){.first_rect = hits.rect_count++, .rect_count = 1, .text = {buffer, buffer ? (size_t) units : 0}};
     }
   }
-  if (text_page) FPDFText_ClosePage(text_page);
-  if (page) FPDF_ClosePage(page);
   bare_pdfium__unlock();
 
   if (error) {
@@ -3555,18 +3586,15 @@ bare_pdfium_text_spans(js_env_t *env, js_callback_info_t *info) {
 // One box per UTF-16 unit of FPDFText_GetText's output, which leaves out the characters
 // PDFium does not print and, where wchar_t is 32 bits, the supplementary ones.
 static const char *
-bare_pdfium__char_boxes(FPDF_DOCUMENT doc, int page_index, float **boxes, size_t *units) {
+bare_pdfium__char_boxes(bare_pdfium_doc_t *handle, int page_index, float **boxes, size_t *units) {
   *boxes = NULL;
   *units = 0;
 
-  FPDF_PAGE page = FPDF_LoadPage(doc, page_index);
+  FPDF_PAGE page = bare_pdfium__page(handle, page_index);
   if (page == NULL) return BARE_PDFIUM_E_PAGE;
 
-  FPDF_TEXTPAGE text_page = FPDFText_LoadPage(page);
-  if (text_page == NULL) {
-    FPDF_ClosePage(page);
-    return BARE_PDFIUM_E_TEXT_PAGE;
-  }
+  FPDF_TEXTPAGE text_page = bare_pdfium__text_page(handle, page);
+  if (text_page == NULL) return BARE_PDFIUM_E_TEXT_PAGE;
 
   const char *error = NULL;
   int count = FPDFText_CountChars(text_page);
@@ -3586,9 +3614,6 @@ bare_pdfium__char_boxes(FPDF_DOCUMENT doc, int page_index, float **boxes, size_t
     box[2] = (float) fabs(right - left);
     box[3] = (float) fabs(top - bottom);
   }
-
-  FPDFText_ClosePage(text_page);
-  FPDF_ClosePage(page);
 
   return error;
 }
@@ -3618,7 +3643,7 @@ bare_pdfium_char_boxes(js_env_t *env, js_callback_info_t *info) {
   float *boxes;
   size_t units;
   bare_pdfium__lock();
-  const char *error = bare_pdfium__char_boxes(handle->doc, page_index, &boxes, &units);
+  const char *error = bare_pdfium__char_boxes(handle, page_index, &boxes, &units);
   bare_pdfium__unlock();
 
   if (error) {
@@ -3638,7 +3663,7 @@ bare_pdfium__boxes_work(uv_work_t *req) {
   bare_pdfium_job_t *job = (bare_pdfium_job_t *) req->data;
   bare_pdfium__lock();
   job->error = job->handle->doc
-                 ? bare_pdfium__char_boxes(job->handle->doc, job->page_index, &job->boxes, &job->units)
+                 ? bare_pdfium__char_boxes(job->handle, job->page_index, &job->boxes, &job->units)
                  : BARE_PDFIUM_E_CLOSED;
   bare_pdfium__unlock();
 }
