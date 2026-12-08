@@ -53,7 +53,10 @@ doc.close()
 - `open(bytes)` vs `openFile(path)` — `open` copies the whole file into memory and
   holds it for the document's life; `openFile` hands PDFium a read callback so it
   pulls pages from disk on demand, which keeps a large PDF from sitting in memory
-  twice. The returned handle is identical either way.
+  twice. On macOS and iOS, `open` shares a buffer of 256 KB or more with the
+  caller copy-on-write instead of copying it, so the document still sees the
+  bytes as they were when it was opened. The returned handle is identical either
+  way.
 - `pageFlags(page)` — `hasImage` is true when the page's images cover more than
   ~5% of it between them, so a figure sliced into tiles counts while a lone
   decoration does not. An image drawn under 8pt across is a rule or a sliver and
@@ -651,7 +654,34 @@ that several characters share by the plain character in a new font's
 `ToUnicode`, rather than a control code or a radical, and lets text in a new
 font find any character the font's own character map draws. `harfbuzz-atexit`
 lets HarfBuzz, which cuts embedded fonts to their glyphs and shapes emoji, free
-its lazily made globals at exit. Then build PDFium for a target from
+its lazily made globals at exit. `page-resource-check` stops the
+`lazy-shared-object-scan` check from aborting on a page tree entry that is not
+a page.
+
+Three patches add entry points the binding calls: `page-insert` adds
+`FPDFPage_Insert`, which adds a page without loading it,
+`page-without-content` adds `FPDF_LoadPageWithoutContent` for the calls that
+only read a page's dictionary, and `shared-fonts` loads font dictionaries that
+are equal once per document and writes one per document.
+
+The rest make PDFium faster and leave what it reads, renders and extracts as
+it was: `aes-armv8`, `clone-visited`, `encoding-lookup`, `faster-font-load`,
+`faster-text-layer`, `flate-rows`, `font-embedding`, `object-parser`,
+`object-tree-traversal`, `parse-and-write-paths`, `recent-objects`,
+`text-blend`, `xref-entries` and `xref-storage`. The commit that added each one
+says what it changes. Three trade something for the time they save:
+
+- `deflate-level` compresses the streams PDFium writes at zlib level 3 instead
+  of 6. Content streams come out about 5% larger.
+- `recent-fonts` keeps the system font files PDFium loaded last, up to 4 MB,
+  after the documents using them close, so the next document does not read
+  them from disk again.
+- `stream-data-on-demand` reads a stream's bytes from the file when they are
+  used instead of copying every stream at parse time. A stream therefore needs
+  its document's source for as long as it lives, which holds for every stream
+  the binding hands out.
+
+Then build PDFium for a target from
 [`gn/target/`](gn/target). Revert the patches with `git apply --reverse` before the next
 `gclient sync`, which needs a clean tree:
 
@@ -686,6 +716,12 @@ npm test
 `.clang-format`. CI also builds a debug Linux addon and Bare with AddressSanitizer
 and runs the tests under LeakSanitizer, with `test/leaks.txt` suppressing leaks
 known in the JavaScript engine.
+
+`npm run bench` times every operation on fixed documents and prints the median
+of seven rounds for each. `--lib <dir>` times another build of the library
+against the same documents, `--filter <regexp>` picks operations, `--rounds <n>`
+sets the number of rounds and `--out <file>` writes the timings as JSON. The
+documents are generated on the first run and kept in `bench/fixtures/`.
 
 `.github/actions/pdfium` runs these steps in CI. `test/render.js` compares renders
 against the expected PNGs from PDFium's own pixel tests, byte for byte.

@@ -31,6 +31,7 @@
     "bare": ">=1.16.0"
   },
   "scripts": {
+    "bench": "bare bench/ops.js",
     "format": "prettier --write . && lunte --fix",
     "lint": "prettier --check . && lunte",
     "test": "brittle-bare --coverage test.js test/compose.js test/emoji.js test/fonts.js test/hardening.js test/markdown.js test/render.js"
@@ -53,6 +54,7 @@
   "devDependencies": {
     "bare-abort-controller": "^1.1.2",
     "bare-fs": "^4.8.2",
+    "bare-hrtime": "^2.1.2",
     "bare-os": "^3.9.3",
     "bare-path": "^3.1.2",
     "brittle": "^3.4.0",
