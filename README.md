@@ -468,9 +468,14 @@ const same = pdfium.compose([
   their content, wrap their cells and repeat the header row on every page they
   cross. Images keep their aspect ratio and shrink to fit.
 - Block `text`, list items and table cells take a string, where `**bold**`,
-  `*italic*` and `` `code` `` are applied, or an array of runs
-  `{ text, bold, italic, code }`. A paragraph can take `align: 'center'`, and an
+  `*italic*`, `` `code` `` and links are applied, or an array of runs
+  `{ text, bold, italic, code, href }`. A paragraph can take `align: 'center'`, and an
   ordered list `start`.
+- Links are clickable: `[text](url)`, `<url>`, a bare `https://` URL, or a run's
+  `href`. Their text is blue and underlined, and every line it wraps onto opens
+  the URL. Only `http`, `https` and `mailto` links are made; any other target,
+  such as a relative path, prints its text alone. A bare URL leaves out trailing
+  punctuation and a `)` that closes nothing, as GitHub does.
 - Markdown covers headings, paragraphs (a line ending in two spaces or `\`
   breaks), bullet and numbered lists with nesting, block quotes, fenced code,
   GitHub tables, rules, `\pagebreak` and images. An image draws only from a
@@ -528,13 +533,15 @@ doc.draw(0, [
   { type: 'text', text: 'Total', font, size: 12, x: 72, y: 720, color: [0, 0, 0] },
   { type: 'rect', x: 72, y: 700, width: 200, height: 1, fill: [0, 0, 0] },
   { type: 'line', x1: 72, y1: 690, x2: 272, y2: 690, color: [150, 150, 150], lineWidth: 0.5 },
-  { type: 'image', image: jpegBytes, x: 72, y: 500, width: 200, height: 150 }
+  { type: 'image', image: jpegBytes, x: 72, y: 500, width: 200, height: 150 },
+  { type: 'link', uri: 'https://example.com', x: 72, y: 480, width: 80, height: 14 }
 ])
 ```
 
 Coordinates are PDF points from the bottom-left corner of the page, and `y` for
 text is its baseline. A rectangle takes `fill`, `stroke` and `lineWidth`, and
-text and fills take `opacity`. The built-in fonts are Helvetica, Times and
+text and fills take `opacity`. A link is an invisible area that opens its `uri`;
+characters outside ASCII are percent-encoded, as a PDF link holds ASCII only. The built-in fonts are Helvetica, Times and
 Courier in regular, bold, italic (oblique) and bold italic. `drawAsync` runs
 the drawing on the worker thread.
 

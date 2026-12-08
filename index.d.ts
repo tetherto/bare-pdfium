@@ -103,6 +103,7 @@ export type DrawItem =
       lineWidth?: number
     }
   | { type: 'image'; image: Uint8Array; x: number; y: number; width: number; height: number }
+  | { type: 'link'; uri: string; x: number; y: number; width: number; height: number }
 
 export interface AddPageOptions {
   width?: number
@@ -110,7 +111,8 @@ export interface AddPageOptions {
   at?: number
 }
 
-export type Run = string | { text: string; bold?: boolean; italic?: boolean; code?: boolean }
+export type Run =
+  string | { text: string; bold?: boolean; italic?: boolean; code?: boolean; href?: string }
 
 export type Inline = string | Run[]
 
