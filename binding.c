@@ -477,21 +477,7 @@ bare_pdfium__wrap_doc(js_env_t *env, bare_pdfium_doc_t *handle) {
   return external;
 }
 
-static int64_t
-bare_pdfium__file_size(FILE *file) {
-#ifdef _WIN32
-  if (_fseeki64(file, 0, SEEK_END) != 0) return -1;
-  int64_t size = _ftelli64(file);
-  _fseeki64(file, 0, SEEK_SET);
-#else
-  if (fseeko(file, 0, SEEK_END) != 0) return -1;
-  off_t size = ftello(file);
-  fseeko(file, 0, SEEK_SET);
-#endif
-  return (int64_t) size;
-}
-
-static const size_t BARE_PDFIUM_WINDOW = 65536;
+static const size_t BARE_PDFIUM_WINDOW = 32768;
 
 static bool
 bare_pdfium__read_at(FILE *file, uint64_t position, unsigned char *buf, size_t size) {
@@ -501,6 +487,18 @@ bare_pdfium__read_at(FILE *file, uint64_t position, unsigned char *buf, size_t s
   if (fseeko(file, (off_t) position, SEEK_SET) != 0) return false;
 #endif
   return fread(buf, 1, size, file) == size;
+}
+
+static int64_t
+bare_pdfium__file_size(FILE *file) {
+#ifdef _WIN32
+  if (_fseeki64(file, 0, SEEK_END) != 0) return -1;
+  int64_t size = _ftelli64(file);
+#else
+  if (fseeko(file, 0, SEEK_END) != 0) return -1;
+  off_t size = ftello(file);
+#endif
+  return (int64_t) size;
 }
 
 static int
@@ -954,6 +952,7 @@ bare_pdfium_open_file(js_env_t *env, js_callback_info_t *info) {
     bare_pdfium__throw(env, BARE_PDFIUM_E_FILE_OPEN);
     return NULL;
   }
+  setvbuf(file, NULL, _IONBF, 0);
 
   int64_t size = bare_pdfium__file_size(file);
   if (size < 0) {
@@ -3103,11 +3102,10 @@ bare_pdfium_new_page(js_env_t *env, js_callback_info_t *info) {
 
   bare_pdfium__lock();
   bare_pdfium__drop_page(handle);
-  FPDF_PAGE page = FPDFPage_New(handle->doc, index, width, height);
-  if (page) FPDF_ClosePage(page);
+  bool added = FPDFPage_Insert(handle->doc, index, width, height);
   bare_pdfium__unlock();
 
-  if (page == NULL) bare_pdfium__throw(env, BARE_PDFIUM_E_ADD_PAGE);
+  if (!added) bare_pdfium__throw(env, BARE_PDFIUM_E_ADD_PAGE);
 
   return NULL;
 }
