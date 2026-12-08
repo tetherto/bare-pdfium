@@ -1,0 +1,21 @@
+diff --git a/core/fxcodec/flate/flatemodule.cpp b/core/fxcodec/flate/flatemodule.cpp
+index 044e18d..1251ca5 100644
+--- a/core/fxcodec/flate/flatemodule.cpp
++++ b/core/fxcodec/flate/flatemodule.cpp
+@@ -66,12 +66,14 @@ uint32_t FlateGetPossiblyTruncatedTotalIn(z_stream* context) {
+   return pdfium::saturated_cast<uint32_t>(context->total_in);
+ }
+ 
++constexpr int kCompressionLevel = 3;
++
+ size_t FlateCompress(pdfium::span<const uint8_t> src_span,
+                      pdfium::span<uint8_t> dest_span) {
+   const auto src_size = pdfium::checked_cast<unsigned long>(src_span.size());
+   auto dest_size = pdfium::checked_cast<unsigned long>(dest_span.size());
+-  if (compress(dest_span.data(), &dest_size, src_span.data(), src_size) !=
+-      Z_OK) {
++  if (compress2(dest_span.data(), &dest_size, src_span.data(), src_size,
++                kCompressionLevel) != Z_OK) {
+     return 0;
+   }
+   return pdfium::checked_cast<size_t>(dest_size);
