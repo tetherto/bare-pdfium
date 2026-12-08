@@ -1,0 +1,113 @@
+diff --git a/core/fxge/dib/cstretchengine.cpp b/core/fxge/dib/cstretchengine.cpp
+index c9fa6fd..f2398c1 100644
+--- a/core/fxge/dib/cstretchengine.cpp
++++ b/core/fxge/dib/cstretchengine.cpp
+@@ -9,6 +9,7 @@
+ #include <math.h>
+ 
+ #include <algorithm>
++#include <limits>
+ #include <type_traits>
+ #include <utility>
+ 
+@@ -319,6 +320,8 @@ bool CStretchEngine::StartStretchHorz() {
+     return false;
+   }
+   cur_row_ = src_clip_.top;
++  vert_started_ = false;
++  vert_failed_ = false;
+   state_ = State::kHorizontal;
+   return true;
+ }
+@@ -536,26 +539,33 @@ bool CStretchEngine::ContinueStretchHorz(PauseIndicatorIface* pPause) {
+       }
+     }
+     rows_to_go--;
++    StretchVertRows(cur_row_);
+   }
+   return false;
+ }
+ 
+ void CStretchEngine::StretchVert() {
+-  if (dest_height_ == 0) {
+-    return;
+-  }
++  StretchVertRows(std::numeric_limits<int>::max());
++}
+ 
+-  WeightTable table;
+-  if (!table.CalculateWeights(dest_height_, dest_clip_.top, dest_clip_.bottom,
+-                              src_height_, src_clip_.top, src_clip_.bottom,
+-                              resample_options_)) {
++void CStretchEngine::StretchVertRows(int ready_row) {
++  if (dest_height_ == 0 || vert_failed_) {
+     return;
+   }
+ 
+   const int dest_cols = dest_clip_.right - dest_clip_.left;
+-  if (dest_cols <= 0) {
+-    return;
++  if (!vert_started_) {
++    vert_started_ = true;
++    vert_row_ = dest_clip_.top;
++    if (!vert_weight_table_.CalculateWeights(
++            dest_height_, dest_clip_.top, dest_clip_.bottom, src_height_,
++            src_clip_.top, src_clip_.bottom, resample_options_) ||
++        dest_cols <= 0) {
++      vert_failed_ = true;
++      return;
++    }
+   }
++  WeightTable& table = vert_weight_table_;
+ 
+   const int DestBpp = dest_bpp_ / 8;
+   const size_t row_bytes = Fx2DSizeOrDie(dest_cols, DestBpp);
+@@ -573,15 +583,21 @@ void CStretchEngine::StretchVert() {
+   // accumulates and so writes every element before anything reads it. The
+   // one case with no first tap -- an empty weight range -- zeroes the
+   // accumulator explicitly below.
+-  auto accum = FixedSizeDataVector<uint32_t>::Uninit(row_bytes);
+-  pdfium::span<uint32_t> accum_span = accum.span();
++  if (vert_accum_.empty()) {
++    vert_accum_ = FixedSizeDataVector<uint32_t>::Uninit(row_bytes);
++  }
++  pdfium::span<uint32_t> accum_span = vert_accum_.span();
+ 
+-  for (int row = dest_clip_.top; row < dest_clip_.bottom; ++row) {
++  for (; vert_row_ < dest_clip_.bottom; ++vert_row_) {
++    const int row = vert_row_;
+     const PixelWeight* pWeights = table.GetPixelWeight(row);
+     pdfium::span<const uint32_t> weights = pWeights->GetWeights();
+     if (!weights.empty()) {
+       CHECK_GE(pWeights->src_start_, src_clip_.top);
+       CHECK_LT(pWeights->src_end_, src_clip_.bottom);
++      if (pWeights->src_end_ > ready_row) {
++        return;
++      }
+     }
+ 
+     // No taps for this row, so the tap loop below writes nothing: zero the
+diff --git a/core/fxge/dib/cstretchengine.h b/core/fxge/dib/cstretchengine.h
+index dd699f9..5458d06 100644
+--- a/core/fxge/dib/cstretchengine.h
++++ b/core/fxge/dib/cstretchengine.h
+@@ -136,6 +136,7 @@ class CStretchEngine {
+   bool StartStretchHorz();
+   bool ContinueStretchHorz(PauseIndicatorIface* pPause);
+   void StretchVert();
++  void StretchVertRows(int ready_row);
+ 
+   const FXDIB_ResampleOptions& GetResampleOptionsForTest() const {
+     return resample_options_;
+@@ -175,6 +176,11 @@ class CStretchEngine {
+   State state_ = State::kInitial;
+   int cur_row_ = 0;
+   WeightTable weight_table_;
++  WeightTable vert_weight_table_;
++  FixedSizeDataVector<uint32_t> vert_accum_;
++  int vert_row_ = 0;
++  bool vert_started_ = false;
++  bool vert_failed_ = false;
+ };
+ 
+ #endif  // CORE_FXGE_DIB_CSTRETCHENGINE_H_
