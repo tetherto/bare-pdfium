@@ -122,6 +122,8 @@ typedef struct {
   // a font loaded from bytes is cut to its glyphs on save, unless imported pages could share it
   bool own_fonts;
   bool imported;
+  // a font whose licence forbids subsetting keeps every font whole
+  bool whole_fonts;
   struct bare_pdfium_image_s *images;
   size_t image_count;
   js_env_t *env;
@@ -1618,7 +1620,7 @@ bare_pdfium__save_document(bare_pdfium_doc_t *handle, bool remove_security, uint
   // PDFium subsets every new font a page's own text uses, and imported pages are new objects too,
   // whose form XObjects and appearances may use glyphs it cannot see
   FPDF_DWORD flags = remove_security ? FPDF_REMOVE_SECURITY : FPDF_NO_INCREMENTAL;
-  if (handle->own_fonts && !handle->imported) flags |= FPDF_SUBSET_NEW_FONTS;
+  if (handle->own_fonts && !handle->imported && !handle->whole_fonts) flags |= FPDF_SUBSET_NEW_FONTS;
 
   if (!FPDF_SaveAsCopy(handle->doc, &writer.base, flags)) {
     free(writer.data);
@@ -2860,6 +2862,26 @@ bare_pdfium_new_page(js_env_t *env, js_callback_info_t *info) {
 }
 
 static js_value_t *
+bare_pdfium_keep_fonts_whole(js_env_t *env, js_callback_info_t *info) {
+  int err;
+
+  size_t argc = 1;
+  js_value_t *argv[1];
+
+  err = js_get_callback_info(env, info, &argc, argv, NULL, NULL);
+  assert(err == 0);
+
+  bare_pdfium_doc_t *handle = bare_pdfium__handle(env, argv[0]);
+  if (!bare_pdfium__usable(env, handle)) return NULL;
+
+  bare_pdfium__lock();
+  handle->whole_fonts = true;
+  bare_pdfium__unlock();
+
+  return NULL;
+}
+
+static js_value_t *
 bare_pdfium_load_font(js_env_t *env, js_callback_info_t *info) {
   int err;
 
@@ -3743,6 +3765,7 @@ bare_pdfium_exports(js_env_t *env, js_value_t *exports) {
   V("fillFormAsync", bare_pdfium_fill_form_async)
   V("newPage", bare_pdfium_new_page)
   V("loadFont", bare_pdfium_load_font)
+  V("keepFontsWhole", bare_pdfium_keep_fonts_whole)
   V("measure", bare_pdfium_measure)
   V("fontMetrics", bare_pdfium_font_metrics)
   V("draw", bare_pdfium_draw)

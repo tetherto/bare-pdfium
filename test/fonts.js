@@ -276,3 +276,25 @@ test('fontFaces names each face of a font or a collection', (t) => {
   t.is(pdfium.fontFaces(collection([NOTO, NOTO])).length, 2)
   t.alike(pdfium.fontFaces(Buffer.from('not a font')), [])
 })
+
+test('a font whose licence forbids subsetting keeps its document whole', (t) => {
+  const pdf = pdfium.compose('这是', { font: withFsType(NOTO, 0x0108) })
+  t.absent(subsetTagged(pdf))
+  t.is(flat(pdf), '这是')
+  t.ok(subsetTagged(pdfium.compose('这是', { font: withFsType(NOTO, 0x0008) })))
+})
+
+test('a face past the faces of a single font is refused', (t) => {
+  t.exception.all(
+    () => pdfium.compose('这是', { font: { data: NOTO, face: 1 } }),
+    /font\.face must be a face index from 0 to 0, got 1/
+  )
+  t.exception.all(() => pdfium.create().loadFont({ data: NOTO, face: 'x' }), /face index/)
+})
+
+const STHEITI = '/System/Library/Fonts/STHeiti Light.ttc'
+
+test('fontFaces gives a face its English names', { skip: !fs.existsSync(STHEITI) }, (t) => {
+  const names = pdfium.fontFaces(fs.readFileSync(STHEITI)).map(({ name }) => name)
+  t.alike(names, ['Heiti TC Light', 'Heiti SC Light'])
+})

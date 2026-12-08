@@ -531,7 +531,10 @@ An embedded font keeps only the glyphs the document draws, so a pan-Unicode or
 CJK font adds kilobytes, not megabytes. Fonts already in a PDF you open are left
 as they are, and a document that imported pages keeps every font whole, since an
 imported page may draw from a loaded font in a way the cut cannot see. A style
-is loaded only when text uses it, and a font loaded twice is embedded once.
+is loaded only when text uses it, apart from the body font, whose metrics set
+every line, and a font loaded twice is embedded once. A font whose licence lets
+it be embedded only whole (OS/2 `fsType` bit 8) keeps every font of its document
+whole.
 `pdfium.fontFaces(bytes)` lists each face's `{ family, style, name }`, to pick
 one of a collection by language or weight. Where a font draws several characters with one glyph, such as an
 ideograph and its Kangxi radical, the text reads back as the plain character.
