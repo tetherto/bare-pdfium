@@ -1,0 +1,110 @@
+diff --git a/core/fpdfapi/edit/cpdf_font_util.cpp b/core/fpdfapi/edit/cpdf_font_util.cpp
+index 66f91a5..c5e2a8f 100644
+--- a/core/fpdfapi/edit/cpdf_font_util.cpp
++++ b/core/fpdfapi/edit/cpdf_font_util.cpp
+@@ -78,8 +78,8 @@ void AddUnicode(fxcrt::ostringstream& buffer, uint32_t unicode) {
+ 
+ }  // namespace
+ 
+-RetainPtr<CPDF_Array> CreateWidthsArray(
+-    const std::map<uint32_t, uint32_t>& widths) {
++template <typename Widths>
++static RetainPtr<CPDF_Array> CreateWidthsArrayFrom(const Widths& widths) {
+   auto widths_array = pdfium::MakeRetain<CPDF_Array>();
+   for (auto it = widths.begin(); it != widths.end(); ++it) {
+     auto next_it = std::next(it);
+@@ -116,8 +116,18 @@ RetainPtr<CPDF_Array> CreateWidthsArray(
+   return widths_array;
+ }
+ 
+-RetainPtr<CPDF_Stream> LoadUnicode(
+-    const std::multimap<uint32_t, uint32_t>& to_unicode) {
++RetainPtr<CPDF_Array> CreateWidthsArray(
++    const std::map<uint32_t, uint32_t>& widths) {
++  return CreateWidthsArrayFrom(widths);
++}
++
++RetainPtr<CPDF_Array> CreateWidthsArray(
++    const std::vector<std::pair<uint32_t, uint32_t>>& widths) {
++  return CreateWidthsArrayFrom(widths);
++}
++
++template <typename ToUnicode>
++static RetainPtr<CPDF_Stream> LoadUnicodeFrom(const ToUnicode& to_unicode) {
+   // A map charcode->unicode
+   std::map<uint32_t, uint32_t> char_to_unicode_map;
+   // A map <char_start, char_end> to vector v of unicode characters of size (end
+@@ -270,3 +280,13 @@ RetainPtr<CPDF_Stream> LoadUnicode(
+   buffer << kToUnicodeEnd;
+   return pdfium::MakeRetain<CPDF_Stream>(&buffer);
+ }
++
++RetainPtr<CPDF_Stream> LoadUnicode(
++    const std::multimap<uint32_t, uint32_t>& to_unicode) {
++  return LoadUnicodeFrom(to_unicode);
++}
++
++RetainPtr<CPDF_Stream> LoadUnicode(
++    const std::vector<std::pair<uint32_t, uint32_t>>& to_unicode) {
++  return LoadUnicodeFrom(to_unicode);
++}
+diff --git a/core/fpdfapi/edit/cpdf_font_util.h b/core/fpdfapi/edit/cpdf_font_util.h
+index 9450680..a764357 100644
+--- a/core/fpdfapi/edit/cpdf_font_util.h
++++ b/core/fpdfapi/edit/cpdf_font_util.h
+@@ -8,6 +8,8 @@
+ #include <stdint.h>
+ 
+ #include <map>
++#include <utility>
++#include <vector>
+ 
+ #include "core/fxcrt/retain_ptr.h"
+ 
+@@ -19,10 +21,14 @@ class CPDF_Stream;
+ // necessary.
+ RetainPtr<CPDF_Array> CreateWidthsArray(
+     const std::map<uint32_t, uint32_t>& widths);
++RetainPtr<CPDF_Array> CreateWidthsArray(
++    const std::vector<std::pair<uint32_t, uint32_t>>& widths);
+ 
+ // Loads the charcode to unicode mapping into a stream. It is the caller's
+ // responsibility to add it to a `CPDF_Document` if necessary.
+ RetainPtr<CPDF_Stream> LoadUnicode(
+     const std::multimap<uint32_t, uint32_t>& to_unicode);
++RetainPtr<CPDF_Stream> LoadUnicode(
++    const std::vector<std::pair<uint32_t, uint32_t>>& to_unicode);
+ 
+ #endif  // CORE_FPDFAPI_EDIT_CPDF_FONT_UTIL_H_
+diff --git a/fpdfsdk/fpdf_edittext.cpp b/fpdfsdk/fpdf_edittext.cpp
+index 1c92421..9e8ec8f 100644
+--- a/fpdfsdk/fpdf_edittext.cpp
++++ b/fpdfsdk/fpdf_edittext.cpp
+@@ -259,14 +259,21 @@ RetainPtr<CPDF_Font> LoadCompositeFont(CPDF_Document* doc,
+   cid_font_dict->SetNewFor<CPDF_Reference>("FontDescriptor", doc,
+                                            font_descriptor_dict->GetObjNum());
+ 
+-  std::multimap<uint32_t, uint32_t> to_unicode;
+-  std::map<uint32_t, uint32_t> widths;
++  std::vector<std::pair<uint32_t, uint32_t>> to_unicode;
++  to_unicode.reserve(char_codes_and_indices.size());
+   for (const auto& item : char_codes_and_indices) {
+-    auto [it, inserted] = widths.try_emplace(item.glyph_index, 0);
+-    if (inserted) {
+-      it->second = font->GetGlyphWidthImpl(item.glyph_index, 0, 0);
++    to_unicode.emplace_back(item.glyph_index, item.char_code);
++  }
++  std::stable_sort(to_unicode.begin(), to_unicode.end(),
++                   [](const auto& lhs, const auto& rhs) {
++                     return lhs.first < rhs.first;
++                   });
++  std::vector<std::pair<uint32_t, uint32_t>> widths;
++  for (const auto& item : to_unicode) {
++    if (widths.empty() || widths.back().first != item.first) {
++      widths.emplace_back(item.first,
++                          font->GetGlyphWidthImpl(item.first, 0, 0));
+     }
+-    to_unicode.emplace(item.glyph_index, item.char_code);
+   }
+   cid_font_dict->SetNewFor<CPDF_Reference>(
+       "W", doc, doc->AddIndirectObject(CreateWidthsArray(widths)));
