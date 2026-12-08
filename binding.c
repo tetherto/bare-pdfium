@@ -647,7 +647,7 @@ bare_pdfium__render_page(bare_pdfium_doc_t *handle, int page_index, double scale
 
   // Paint white first: a page with no background renders onto transparency,
   // and a vision model reads a transparent PNG as a black rectangle.
-  FPDFBitmap_FillRect(bitmap, 0, 0, (int) width, (int) height, 0xffffffff);
+  memset(rgba, 0xff, (size_t) stride * (size_t) height);
   int flags = FPDF_ANNOT | FPDF_REVERSE_BYTE_ORDER;
   bool aborted = false;
   if (abort) {
