@@ -30,6 +30,11 @@
 #include <mach/vm_map.h>
 #endif
 
+#ifndef _WIN32
+#include <errno.h>
+#include <unistd.h>
+#endif
+
 // PDFium is not thread-safe and wants a single process-lifetime init; there is
 // no matching destroy — the library lives for the life of the process.
 static bool bare_pdfium_initialized = false;
@@ -483,10 +488,18 @@ static bool
 bare_pdfium__read_at(FILE *file, uint64_t position, unsigned char *buf, size_t size) {
 #ifdef _WIN32
   if (_fseeki64(file, (int64_t) position, SEEK_SET) != 0) return false;
-#else
-  if (fseeko(file, (off_t) position, SEEK_SET) != 0) return false;
-#endif
   return fread(buf, 1, size, file) == size;
+#else
+  int fd = fileno(file);
+  size_t done = 0;
+  while (done < size) {
+    ssize_t n = pread(fd, buf + done, size - done, (off_t) (position + done));
+    if (n < 0 && errno == EINTR) continue;
+    if (n <= 0) return false;
+    done += (size_t) n;
+  }
+  return true;
+#endif
 }
 
 static int64_t
