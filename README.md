@@ -484,9 +484,11 @@ const same = pdfium.compose([
   GitHub tables, rules, `\pagebreak` and images. An image draws only from a
   `data:` URI, as the input is a string with no files beside it; any other
   source prints its alt text.
-- Images are PNG or JPEG bytes. JPEGs are embedded as they are, and PNGs are
-  decoded with [`bare-png`](https://github.com/holepunchto/bare-png), loaded only
-  when one is used. A PNG with no transparency is stored without an alpha mask.
+- Images are PNG or JPEG bytes. JPEGs are embedded as they are. A PNG that is
+  8-bit RGB or RGBA, not interlaced and intact is decoded by the addon itself;
+  any other PNG is decoded with
+  [`bare-png`](https://github.com/holepunchto/bare-png), loaded only when one is
+  used. A PNG with no transparency is stored without an alpha mask.
 - An image used more than once is stored once: every use draws the same
   embedded copy. `compose` does this for repeated blocks with the same `data`;
   `draw` does it within a document when you pass the same `Buffer` again.
@@ -658,29 +660,40 @@ its lazily made globals at exit. `page-resource-check` stops the
 `lazy-shared-object-scan` check from aborting on a page tree entry that is not
 a page.
 
-Three patches add entry points the binding calls: `page-insert` adds
+Five patches add entry points the binding calls: `page-insert` adds
 `FPDFPage_Insert`, which adds a page without loading it,
 `page-without-content` adds `FPDF_LoadPageWithoutContent` for the calls that
-only read a page's dictionary, and `shared-fonts` loads font dictionaries that
-are equal once per document and writes one per document.
+only read a page's dictionary, `shared-fonts` loads font dictionaries that
+are equal once per document and writes one per document, `png-inflate` adds
+`FPDF_InflateSegments` and `FPDF_Crc32` for the binding's PNG decoder, and
+`rendered-bitmap-rgba` adds `FPDFImageObj_GetRenderedBitmapRGBA`.
 
 The rest make PDFium faster and leave what it reads, renders and extracts as
 it was: `aes-armv8`, `clone-visited`, `encoding-lookup`, `faster-font-load`,
-`faster-text-layer`, `flate-rows`, `font-embedding`, `glyph-lookup`,
-`object-parser`, `object-tree-traversal`, `opaque-span`,
-`parse-and-write-paths`, `recent-objects`, `text-blend`, `xref-entries` and
-`xref-storage`. The commit that added each one
-says what it changes. Three trade something for the time they save:
+`faster-text-layer`, `flate-rows`, `font-embedding`, `font-tables`,
+`glyph-lookup`, `object-parser`, `object-tree-traversal`, `opaque-span`,
+`page-image-streaming`, `parse-and-write-paths`, `quicker-create`,
+`recent-objects`, `short-compare`, `stretch-rows`, `text-blend`,
+`xref-entries` and `xref-storage`. The commit that added each one says what it
+changes. Some trade something for the time they save:
 
 - `deflate-level` compresses the streams PDFium writes at zlib level 3 instead
   of 6. Content streams come out about 5% larger.
-- `recent-fonts` keeps the system font files PDFium loaded last, up to 4 MB,
-  after the documents using them close, so the next document does not read
-  them from disk again.
-- `stream-data-on-demand` reads a stream's bytes from the file when they are
-  used instead of copying every stream at parse time. A stream therefore needs
-  its document's source for as long as it lives, which holds for every stream
-  the binding hands out.
+- `recent-fonts` and `recent-glyphs` keep, after the documents using them
+  close, the system font files PDFium loaded last, up to 4 MB, and the glyphs
+  it rasterised from system and built-in fonts, up to 4 MB, so the next
+  document neither reads the files nor draws the glyphs again.
+- `stream-data-on-demand` and `stream-in-place` read a stream's bytes from the
+  document's source when they are used, in place when the document was opened
+  from memory, instead of copying every stream at parse time. A stream
+  therefore needs its document's source for as long as it lives, which holds
+  for every stream the binding hands out.
+- `read-ahead-inflate` and `stream-encoding-threads` use more than one thread:
+  an image of 256 KB or more is inflated on a second thread while its rows are
+  converted and scaled, and a save compresses a new document's streams of
+  32 KB or more on up to eight threads. The binding likewise decodes the PNG
+  images of one `draw` or `compose` call on up to eight threads. All of them
+  join before the call returns or the document closes.
 
 Then build PDFium for a target from
 [`gn/target/`](gn/target). Revert the patches with `git apply --reverse` before the next
