@@ -666,9 +666,10 @@ are equal once per document and writes one per document.
 
 The rest make PDFium faster and leave what it reads, renders and extracts as
 it was: `aes-armv8`, `clone-visited`, `encoding-lookup`, `faster-font-load`,
-`faster-text-layer`, `flate-rows`, `font-embedding`, `object-parser`,
-`object-tree-traversal`, `parse-and-write-paths`, `recent-objects`,
-`text-blend`, `xref-entries` and `xref-storage`. The commit that added each one
+`faster-text-layer`, `flate-rows`, `font-embedding`, `glyph-lookup`,
+`object-parser`, `object-tree-traversal`, `opaque-span`,
+`parse-and-write-paths`, `recent-objects`, `text-blend`, `xref-entries` and
+`xref-storage`. The commit that added each one
 says what it changes. Three trade something for the time they save:
 
 - `deflate-level` compresses the streams PDFium writes at zlib level 3 instead
