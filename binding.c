@@ -21,6 +21,11 @@
 #include <utf.h>
 #include <uv.h>
 
+#if defined(__APPLE__)
+#include <mach/mach.h>
+#include <mach/vm_map.h>
+#endif
+
 // PDFium is not thread-safe and wants a single process-lifetime init; there is
 // no matching destroy — the library lives for the life of the process.
 static bool bare_pdfium_initialized = false;
@@ -115,6 +120,7 @@ bare_pdfium__error_value(js_env_t *env, const char *error) {
 typedef struct {
   FPDF_DOCUMENT doc;
   void *buf;
+  size_t mapped;
   FILE *file;
   FPDF_FILEACCESS access;
   uint8_t *window;
@@ -274,6 +280,72 @@ bare_pdfium__release(bare_pdfium_doc_t *handle) {
   }
 }
 
+#if defined(__APPLE__)
+static const size_t BARE_PDFIUM_MIN_SHARED_SOURCE = 262144;
+static const int BARE_PDFIUM_MAX_SOURCE_REGIONS = 64;
+
+static bool
+bare_pdfium__anonymous_memory(vm_address_t start, vm_size_t size) {
+  vm_address_t cursor = start;
+  vm_address_t end = start + size;
+  for (int i = 0; i < BARE_PDFIUM_MAX_SOURCE_REGIONS && cursor < end; i++) {
+    vm_address_t address = cursor;
+    vm_size_t length = 0;
+    vm_region_extended_info_data_t info;
+    mach_msg_type_number_t count = VM_REGION_EXTENDED_INFO_COUNT;
+    mach_port_t object = MACH_PORT_NULL;
+    if (vm_region_64(mach_task_self(), &address, &length, VM_REGION_EXTENDED_INFO, (vm_region_info_t) &info, &count, &object) != KERN_SUCCESS) return false;
+    if (address > cursor || info.external_pager || !(info.protection & VM_PROT_READ)) return false;
+    cursor = address + length;
+  }
+  return cursor >= end;
+}
+
+static void *
+bare_pdfium__share_source(const uint8_t *pdf, size_t len, size_t *mapped) {
+  if (len < BARE_PDFIUM_MIN_SHARED_SOURCE) return NULL;
+  vm_address_t start = trunc_page((vm_address_t) pdf);
+  vm_size_t size = round_page((vm_address_t) pdf + len) - start;
+  if (!bare_pdfium__anonymous_memory(start, size)) return NULL;
+  vm_address_t target = 0;
+  vm_prot_t current, maximum;
+  if (vm_remap(mach_task_self(), &target, size, 0, VM_FLAGS_ANYWHERE, mach_task_self(), start, TRUE, &current, &maximum, VM_INHERIT_NONE) != KERN_SUCCESS) return NULL;
+  if (!(current & VM_PROT_READ)) {
+    vm_deallocate(mach_task_self(), target, size);
+    return NULL;
+  }
+  *mapped = size;
+  return (void *) target;
+}
+#endif
+
+static void *
+bare_pdfium__copy_source(const uint8_t *pdf, size_t len, size_t *mapped, const uint8_t **data) {
+  *mapped = 0;
+#if defined(__APPLE__)
+  void *shared = bare_pdfium__share_source(pdf, len, mapped);
+  if (shared) {
+    *data = (const uint8_t *) shared + ((vm_address_t) pdf - trunc_page((vm_address_t) pdf));
+    return shared;
+  }
+#endif
+  void *copy = malloc(len == 0 ? 1 : len);
+  if (copy) memcpy(copy, pdf, len);
+  *data = copy;
+  return copy;
+}
+
+static void
+bare_pdfium__free_source(void *source, size_t mapped) {
+#if defined(__APPLE__)
+  if (mapped) {
+    vm_deallocate(mach_task_self(), (vm_address_t) source, mapped);
+    return;
+  }
+#endif
+  free(source);
+}
+
 static void
 bare_pdfium__release_files(bare_pdfium_doc_t *handle) {
   if (handle->file) {
@@ -283,8 +355,9 @@ bare_pdfium__release_files(bare_pdfium_doc_t *handle) {
   free(handle->window);
   handle->window = NULL;
   handle->window_len = 0;
-  free(handle->buf);
+  bare_pdfium__free_source(handle->buf, handle->mapped);
   handle->buf = NULL;
+  handle->mapped = 0;
 }
 
 static void
@@ -792,19 +865,24 @@ bare_pdfium_open(js_env_t *env, js_callback_info_t *info) {
   assert(err == 0);
   password[password_len < sizeof(password) ? password_len : sizeof(password) - 1] = '\0';
 
-  void *copy = malloc(len == 0 ? 1 : len);
-  memcpy(copy, pdf, len);
+  size_t mapped;
+  const uint8_t *data;
+  void *copy = bare_pdfium__copy_source(pdf, len, &mapped, &data);
+  if (copy == NULL) {
+    bare_pdfium__throw(env, BARE_PDFIUM_E_MEMORY);
+    return NULL;
+  }
 
   bare_pdfium__lock();
   bare_pdfium__ensure_init();
   FPDF_DOCUMENT doc =
-    FPDF_LoadMemDocument(copy, (int) len, password_len ? password : NULL);
+    FPDF_LoadMemDocument(data, (int) len, password_len ? password : NULL);
   unsigned long code = doc == NULL ? FPDF_GetLastError() : FPDF_ERR_SUCCESS;
   if (doc) bare_pdfium_documents++;
   bare_pdfium__unlock();
 
   if (doc == NULL) {
-    free(copy);
+    bare_pdfium__free_source(copy, mapped);
     bare_pdfium__throw_load_error(env, code);
     return NULL;
   }
@@ -812,6 +890,7 @@ bare_pdfium_open(js_env_t *env, js_callback_info_t *info) {
   bare_pdfium_doc_t *handle = calloc(1, sizeof(bare_pdfium_doc_t));
   handle->doc = doc;
   handle->buf = copy;
+  handle->mapped = mapped;
   handle->file = NULL;
   handle->source_len = len;
 
