@@ -117,6 +117,9 @@ typedef struct {
   void *buf;
   FILE *file;
   FPDF_FILEACCESS access;
+  uint8_t *window;
+  uint64_t window_start;
+  size_t window_len;
   FPDF_FONT *fonts;
   size_t font_count;
   struct bare_pdfium_image_s *images;
@@ -270,6 +273,9 @@ bare_pdfium__release_files(bare_pdfium_doc_t *handle) {
     fclose(handle->file);
     handle->file = NULL;
   }
+  free(handle->window);
+  handle->window = NULL;
+  handle->window_len = 0;
   free(handle->buf);
   handle->buf = NULL;
 }
@@ -382,15 +388,59 @@ bare_pdfium__file_size(FILE *file) {
   return (int64_t) size;
 }
 
+static const size_t BARE_PDFIUM_WINDOW = 65536;
+
+static bool
+bare_pdfium__read_at(FILE *file, uint64_t position, unsigned char *buf, size_t size) {
+#ifdef _WIN32
+  if (_fseeki64(file, (int64_t) position, SEEK_SET) != 0) return false;
+#else
+  if (fseeko(file, (off_t) position, SEEK_SET) != 0) return false;
+#endif
+  return fread(buf, 1, size, file) == size;
+}
+
 static int
 bare_pdfium__get_block(void *param, unsigned long position, unsigned char *buf, unsigned long size) {
-  FILE *file = (FILE *) param;
-#ifdef _WIN32
-  if (_fseeki64(file, (int64_t) position, SEEK_SET) != 0) return 0;
-#else
-  if (fseeko(file, (off_t) position, SEEK_SET) != 0) return 0;
-#endif
-  return fread(buf, 1, size, file) == size ? 1 : 0;
+  bare_pdfium_doc_t *handle = (bare_pdfium_doc_t *) param;
+  uint64_t length = handle->access.m_FileLen;
+  if (position > length || size > length - position) return 0;
+  if (size == 0) return 1;
+  if (size >= BARE_PDFIUM_WINDOW) return bare_pdfium__read_at(handle->file, position, buf, size) ? 1 : 0;
+
+  if (handle->window_len == 0 || position < handle->window_start || position + size > handle->window_start + handle->window_len) {
+    if (handle->window == NULL) handle->window = malloc(BARE_PDFIUM_WINDOW);
+    if (handle->window == NULL) return bare_pdfium__read_at(handle->file, position, buf, size) ? 1 : 0;
+    uint64_t start = position - position % BARE_PDFIUM_WINDOW;
+    if (position + size > start + BARE_PDFIUM_WINDOW) start = position;
+    size_t len = length - start < BARE_PDFIUM_WINDOW ? (size_t) (length - start) : BARE_PDFIUM_WINDOW;
+    handle->window_len = 0;
+    if (!bare_pdfium__read_at(handle->file, start, handle->window, len)) return 0;
+    handle->window_start = start;
+    handle->window_len = len;
+  }
+
+  memcpy(buf, handle->window + (position - handle->window_start), size);
+  return 1;
+}
+
+static double *
+bare_pdfium__doubles(js_env_t *env, js_value_t *value) {
+  void *data;
+  int err = js_get_typedarray_info(env, value, NULL, &data, NULL, NULL, NULL);
+  assert(err == 0);
+  return (double *) data;
+}
+
+static js_value_t *
+bare_pdfium__typedarray(js_env_t *env, js_typedarray_type_t type, size_t element_size, size_t len, void **data) {
+  int err;
+  js_value_t *buffer, *result;
+  err = js_create_arraybuffer(env, len * element_size, data, &buffer);
+  assert(err == 0);
+  err = js_create_typedarray(env, type, len, buffer, 0, &result);
+  assert(err == 0);
+  return result;
 }
 
 static bare_pdfium_doc_t *
@@ -472,7 +522,7 @@ bare_pdfium__raster(FPDF_BITMAP bitmap, bare_pdfium_raster_t *raster) {
 }
 
 static void
-bare_pdfium__finalize_rgba(js_env_t *env, void *data, void *finalize_hint) {
+bare_pdfium__finalize_buffer(js_env_t *env, void *data, void *finalize_hint) {
   free(data);
 }
 
@@ -491,7 +541,7 @@ bare_pdfium__raster_result(js_env_t *env, bare_pdfium_raster_t *raster) {
   size_t len = (size_t) raster->width * (size_t) raster->height * 4;
 
   js_value_t *buffer;
-  err = js_create_external_arraybuffer(env, raster->rgba, len, bare_pdfium__finalize_rgba, NULL, &buffer);
+  err = js_create_external_arraybuffer(env, raster->rgba, len, bare_pdfium__finalize_buffer, NULL, &buffer);
   assert(err == 0);
   raster->rgba = NULL;
 
@@ -759,7 +809,7 @@ bare_pdfium_open_file(js_env_t *env, js_callback_info_t *info) {
   handle->file = file;
   handle->access.m_FileLen = (unsigned long) size;
   handle->access.m_GetBlock = bare_pdfium__get_block;
-  handle->access.m_Param = file;
+  handle->access.m_Param = handle;
 
   bare_pdfium__lock();
   bare_pdfium__ensure_init();
@@ -770,6 +820,7 @@ bare_pdfium_open_file(js_env_t *env, js_callback_info_t *info) {
 
   if (handle->doc == NULL) {
     fclose(file);
+    free(handle->window);
     free(handle);
     bare_pdfium__throw_load_error(env, code);
     return NULL;
@@ -827,8 +878,8 @@ static js_value_t *
 bare_pdfium_page_size(js_env_t *env, js_callback_info_t *info) {
   int err;
 
-  size_t argc = 2;
-  js_value_t *argv[2];
+  size_t argc = 3;
+  js_value_t *argv[3];
 
   err = js_get_callback_info(env, info, &argc, argv, NULL, NULL);
   assert(err == 0);
@@ -849,23 +900,11 @@ bare_pdfium_page_size(js_env_t *env, js_callback_info_t *info) {
     return NULL;
   }
 
-  js_value_t *result;
-  err = js_create_object(env, &result);
-  assert(err == 0);
+  double *out = bare_pdfium__doubles(env, argv[2]);
+  out[0] = size.width;
+  out[1] = size.height;
 
-  js_value_t *width;
-  err = js_create_double(env, size.width, &width);
-  assert(err == 0);
-  err = js_set_named_property(env, result, "width", width);
-  assert(err == 0);
-
-  js_value_t *height;
-  err = js_create_double(env, size.height, &height);
-  assert(err == 0);
-  err = js_set_named_property(env, result, "height", height);
-  assert(err == 0);
-
-  return result;
+  return NULL;
 }
 
 static const int BARE_PDFIUM_MAX_FORM_DEPTH = 32;
@@ -996,10 +1035,8 @@ bare_pdfium_page_flags(js_env_t *env, js_callback_info_t *info) {
   bare_pdfium__unlock();
 
   js_value_t *result;
-  err = js_create_object(env, &result);
+  err = js_create_uint32(env, (flags.has_image ? 1 : 0) | (flags.has_text ? 2 : 0), &result);
   assert(err == 0);
-  bare_pdfium__set_bool(env, result, "hasImage", flags.has_image);
-  bare_pdfium__set_bool(env, result, "hasText", flags.has_text);
 
   return result;
 }
@@ -1070,6 +1107,14 @@ bare_pdfium__collect_image(FPDF_PAGEOBJECT object, int type, const bare_pdfium_b
   return true;
 }
 
+static void
+bare_pdfium__box_numbers(const bare_pdfium_box_t *box, double *out) {
+  out[0] = round(box->left * 1000) / 1000;
+  out[1] = round(box->bottom * 1000) / 1000;
+  out[2] = round((box->right - box->left) * 1000) / 1000;
+  out[3] = round((box->top - box->bottom) * 1000) / 1000;
+}
+
 static js_value_t *
 bare_pdfium__box_value(js_env_t *env, const bare_pdfium_box_t *box) {
   int err;
@@ -1134,14 +1179,10 @@ bare_pdfium_image_bounds(js_env_t *env, js_callback_info_t *info) {
     return NULL;
   }
 
-  js_value_t *result;
-  err = js_create_array(env, &result);
-  assert(err == 0);
-
-  for (size_t i = 0; i < count; i++) {
-    err = js_set_element(env, result, (uint32_t) i, bare_pdfium__box_value(env, &found.boxes[i]));
-    assert(err == 0);
-  }
+  void *data;
+  js_value_t *result = bare_pdfium__typedarray(env, js_float64array, sizeof(double), count * 4, &data);
+  for (size_t i = 0; i < count; i++)
+    bare_pdfium__box_numbers(&found.boxes[i], (double *) data + i * 4);
 
   free(found.boxes);
 
@@ -1641,7 +1682,8 @@ bare_pdfium__save_document(FPDF_DOCUMENT doc, bool remove_security, uint8_t **da
     return BARE_PDFIUM_E_SAVE;
   }
 
-  *data = writer.data;
+  uint8_t *exact = writer.len ? realloc(writer.data, writer.len) : NULL;
+  *data = exact ? exact : writer.data;
   *len = writer.len;
   return NULL;
 }
@@ -2358,11 +2400,13 @@ bare_pdfium__edit_result(js_env_t *env, bare_pdfium_edit_job_t *job) {
   int err;
   js_value_t *result;
 
-  if (job->result == BARE_PDFIUM_RESULT_BUFFER) {
-    void *data;
-    err = js_create_arraybuffer(env, job->len, &data, &result);
+  if (job->result == BARE_PDFIUM_RESULT_BUFFER && job->len > 0) {
+    err = js_create_external_arraybuffer(env, job->data, job->len, bare_pdfium__finalize_buffer, NULL, &result);
     assert(err == 0);
-    memcpy(data, job->data, job->len);
+    job->data = NULL;
+  } else if (job->result == BARE_PDFIUM_RESULT_BUFFER) {
+    err = js_create_arraybuffer(env, 0, NULL, &result);
+    assert(err == 0);
   } else if (job->result == BARE_PDFIUM_RESULT_WIDGETS) {
     result = bare_pdfium__widgets_result(env, job->widgets, job->widget_count);
   } else {
@@ -2496,30 +2540,6 @@ bare_pdfium__edit(js_env_t *env, js_callback_info_t *info, bare_pdfium_edit_setu
   assert(err == 0);
 
   return promise;
-}
-
-static double
-bare_pdfium__number(js_env_t *env, js_value_t *object, const char *name) {
-  int err;
-  js_value_t *value;
-  err = js_get_named_property(env, object, name, &value);
-  assert(err == 0);
-  js_value_type_t type;
-  err = js_typeof(env, value, &type);
-  assert(err == 0);
-  if (type != js_number) return 0;
-  double result;
-  err = js_get_value_double(env, value, &result);
-  assert(err == 0);
-  return result;
-}
-
-static js_value_t *
-bare_pdfium__property(js_env_t *env, js_value_t *object, const char *name) {
-  js_value_t *value;
-  int err = js_get_named_property(env, object, name, &value);
-  assert(err == 0);
-  return value;
 }
 
 static uint8_t *
@@ -2724,6 +2744,23 @@ bare_pdfium__draw_work(bare_pdfium_edit_job_t *job) {
   return error;
 }
 
+enum {
+  BARE_PDFIUM_ITEM_KIND,
+  BARE_PDFIUM_ITEM_X,
+  BARE_PDFIUM_ITEM_Y,
+  BARE_PDFIUM_ITEM_X2,
+  BARE_PDFIUM_ITEM_Y2,
+  BARE_PDFIUM_ITEM_WIDTH,
+  BARE_PDFIUM_ITEM_HEIGHT,
+  BARE_PDFIUM_ITEM_SIZE,
+  BARE_PDFIUM_ITEM_LINE_WIDTH,
+  BARE_PDFIUM_ITEM_FILL,
+  BARE_PDFIUM_ITEM_STROKE,
+  BARE_PDFIUM_ITEM_FONT,
+  BARE_PDFIUM_ITEM_IMAGE,
+  BARE_PDFIUM_ITEM_FIELDS
+};
+
 static void
 bare_pdfium__draw_setup(js_env_t *env, js_value_t **argv, bare_pdfium_edit_job_t *job) {
   int err;
@@ -2731,38 +2768,44 @@ bare_pdfium__draw_setup(js_env_t *env, js_value_t **argv, bare_pdfium_edit_job_t
   err = js_get_value_int32(env, argv[1], &job->number);
   assert(err == 0);
 
-  uint32_t count;
-  err = js_get_array_length(env, argv[2], &count);
+  void *data;
+  size_t len;
+  err = js_get_typedarray_info(env, argv[2], NULL, &data, &len, NULL, NULL);
   assert(err == 0);
+
+  const double *numbers = (const double *) data;
+  size_t count = len / BARE_PDFIUM_ITEM_FIELDS;
 
   job->items = calloc(count ? count : 1, sizeof(bare_pdfium_draw_item_t));
   job->item_count = count;
 
-  for (uint32_t i = 0; i < count; i++) {
-    js_value_t *value;
-    err = js_get_element(env, argv[2], i, &value);
-    assert(err == 0);
+  for (size_t i = 0; i < count; i++) {
+    const double *fields = numbers + i * BARE_PDFIUM_ITEM_FIELDS;
 
     bare_pdfium_draw_item_t *item = &job->items[i];
-    item->kind = (bare_pdfium_draw_kind_t) bare_pdfium__number(env, value, "kind");
-    item->x = bare_pdfium__number(env, value, "x");
-    item->y = bare_pdfium__number(env, value, "y");
-    item->x2 = bare_pdfium__number(env, value, "x2");
-    item->y2 = bare_pdfium__number(env, value, "y2");
-    item->width = bare_pdfium__number(env, value, "width");
-    item->height = bare_pdfium__number(env, value, "height");
-    item->size = bare_pdfium__number(env, value, "size");
-    item->line_width = bare_pdfium__number(env, value, "lineWidth");
-    item->fill = (uint32_t) bare_pdfium__number(env, value, "fill");
-    item->stroke = (uint32_t) bare_pdfium__number(env, value, "stroke");
-    item->font = (int32_t) bare_pdfium__number(env, value, "font");
+    item->kind = (bare_pdfium_draw_kind_t) fields[BARE_PDFIUM_ITEM_KIND];
+    item->x = fields[BARE_PDFIUM_ITEM_X];
+    item->y = fields[BARE_PDFIUM_ITEM_Y];
+    item->x2 = fields[BARE_PDFIUM_ITEM_X2];
+    item->y2 = fields[BARE_PDFIUM_ITEM_Y2];
+    item->width = fields[BARE_PDFIUM_ITEM_WIDTH];
+    item->height = fields[BARE_PDFIUM_ITEM_HEIGHT];
+    item->size = fields[BARE_PDFIUM_ITEM_SIZE];
+    item->line_width = fields[BARE_PDFIUM_ITEM_LINE_WIDTH];
+    item->fill = (uint32_t) fields[BARE_PDFIUM_ITEM_FILL];
+    item->stroke = (uint32_t) fields[BARE_PDFIUM_ITEM_STROKE];
+    item->font = (int32_t) fields[BARE_PDFIUM_ITEM_FONT];
+    item->image = (int32_t) fields[BARE_PDFIUM_ITEM_IMAGE];
 
+    if (item->kind != BARE_PDFIUM_DRAW_TEXT && item->kind != BARE_PDFIUM_DRAW_LINK) continue;
+
+    js_value_t *string;
+    err = js_get_element(env, argv[3], (uint32_t) i, &string);
+    assert(err == 0);
     if (item->kind == BARE_PDFIUM_DRAW_TEXT) {
-      item->text = bare_pdfium__utf16(env, bare_pdfium__property(env, value, "text"));
-    } else if (item->kind == BARE_PDFIUM_DRAW_IMAGE) {
-      item->image = (int32_t) bare_pdfium__number(env, value, "image");
-    } else if (item->kind == BARE_PDFIUM_DRAW_LINK) {
-      item->uri = bare_pdfium__utf8(env, bare_pdfium__property(env, value, "uri"));
+      item->text = bare_pdfium__utf16(env, string);
+    } else {
+      item->uri = bare_pdfium__utf8(env, string);
     }
   }
 
@@ -2943,7 +2986,7 @@ bare_pdfium_load_font(js_env_t *env, js_callback_info_t *info) {
 }
 
 static js_value_t *
-bare_pdfium_measure(js_env_t *env, js_callback_info_t *info) {
+bare_pdfium_glyph_width(js_env_t *env, js_callback_info_t *info) {
   int err;
 
   size_t argc = 3;
@@ -2959,28 +3002,20 @@ bare_pdfium_measure(js_env_t *env, js_callback_info_t *info) {
   err = js_get_value_int32(env, argv[1], &index);
   assert(err == 0);
 
-  utf16_t *text = bare_pdfium__utf16(env, argv[2]);
+  uint32_t code;
+  err = js_get_value_uint32(env, argv[2], &code);
+  assert(err == 0);
 
-  double total = 0;
+  float width = 0;
   bool known = true;
 
   bare_pdfium__lock();
   if (index < 0 || (size_t) index >= handle->font_count) {
     known = false;
-  } else {
-    FPDF_FONT font = handle->fonts[index];
-    for (size_t i = 0; text[i]; i++) {
-      uint32_t code = text[i];
-      if (code >= 0xd800 && code <= 0xdbff && text[i + 1] >= 0xdc00 && text[i + 1] <= 0xdfff) {
-        code = 0x10000 + ((code - 0xd800) << 10) + (text[++i] - 0xdc00);
-      }
-      float width;
-      if (FPDFFont_GetGlyphWidth(font, code, 1000, &width)) total += width;
-    }
+  } else if (!FPDFFont_GetGlyphWidth(handle->fonts[index], code, 1000, &width)) {
+    width = 0;
   }
   bare_pdfium__unlock();
-
-  free(text);
 
   if (!known) {
     bare_pdfium__throw(env, BARE_PDFIUM_E_FONT_UNKNOWN);
@@ -2988,7 +3023,7 @@ bare_pdfium_measure(js_env_t *env, js_callback_info_t *info) {
   }
 
   js_value_t *result;
-  err = js_create_double(env, total, &result);
+  err = js_create_double(env, width, &result);
   assert(err == 0);
   return result;
 }
@@ -2997,8 +3032,8 @@ static js_value_t *
 bare_pdfium_font_metrics(js_env_t *env, js_callback_info_t *info) {
   int err;
 
-  size_t argc = 2;
-  js_value_t *argv[2];
+  size_t argc = 3;
+  js_value_t *argv[3];
 
   err = js_get_callback_info(env, info, &argc, argv, NULL, NULL);
   assert(err == 0);
@@ -3027,21 +3062,11 @@ bare_pdfium_font_metrics(js_env_t *env, js_callback_info_t *info) {
     return NULL;
   }
 
-  js_value_t *result;
-  err = js_create_object(env, &result);
-  assert(err == 0);
+  double *out = bare_pdfium__doubles(env, argv[2]);
+  out[0] = ascent;
+  out[1] = descent;
 
-  js_value_t *value;
-  err = js_create_double(env, ascent, &value);
-  assert(err == 0);
-  err = js_set_named_property(env, result, "ascent", value);
-  assert(err == 0);
-  err = js_create_double(env, descent, &value);
-  assert(err == 0);
-  err = js_set_named_property(env, result, "descent", value);
-  assert(err == 0);
-
-  return result;
+  return NULL;
 }
 
 static void
@@ -3057,28 +3082,33 @@ typedef struct {
   size_t units;
 } bare_pdfium_string_t;
 
+#define BARE_PDFIUM_STRING_UNITS 128
+
+typedef struct {
+  unsigned short units[BARE_PDFIUM_STRING_UNITS];
+  unsigned short *heap;
+} bare_pdfium_string_buffer_t;
+
+typedef unsigned long (*bare_pdfium_string_fn)(void *context, void *buffer, unsigned long bytes);
+
 static bare_pdfium_string_t
-bare_pdfium__utf16_bytes(unsigned long bytes, unsigned short *buffer) {
-  bare_pdfium_string_t result = {buffer, bytes >= 2 ? bytes / 2 - 1 : 0};
-  if (result.units == 0) {
-    free(buffer);
-    result.text = NULL;
+bare_pdfium__read_string(bare_pdfium_string_buffer_t *buffer, bare_pdfium_string_fn fn, void *context) {
+  buffer->heap = NULL;
+  unsigned short *text = buffer->units;
+  unsigned long bytes = fn(context, text, sizeof(buffer->units));
+  if (bytes > sizeof(buffer->units)) {
+    text = buffer->heap = malloc(bytes);
+    if (text == NULL) return (bare_pdfium_string_t){NULL, 0};
+    bytes = fn(context, text, bytes);
   }
-  return result;
+  if (bytes <= 2) return (bare_pdfium_string_t){NULL, 0};
+  return (bare_pdfium_string_t){text, bytes / 2 - 1};
 }
 
 static js_value_t *
 bare_pdfium__string_or_null(js_env_t *env, bare_pdfium_string_t string) {
   js_value_t *result;
   int err = string.text ? js_create_string_utf16le(env, (const utf16_t *) string.text, string.units, &result) : js_get_null(env, &result);
-  assert(err == 0);
-  return result;
-}
-
-static js_value_t *
-bare_pdfium__int_or_null(js_env_t *env, int value) {
-  js_value_t *result;
-  int err = value >= 0 ? js_create_int64(env, value, &result) : js_get_null(env, &result);
   assert(err == 0);
   return result;
 }
@@ -3092,6 +3122,24 @@ bare_pdfium__read_args(js_env_t *env, js_callback_info_t *info, size_t expected,
   return bare_pdfium__usable(env, handle) ? handle : NULL;
 }
 
+typedef struct {
+  FPDF_DOCUMENT doc;
+  const char *tag;
+  int page_index;
+} bare_pdfium_string_source_t;
+
+static unsigned long
+bare_pdfium__meta_text(void *context, void *buffer, unsigned long bytes) {
+  bare_pdfium_string_source_t *source = (bare_pdfium_string_source_t *) context;
+  return FPDF_GetMetaText(source->doc, source->tag, buffer, bytes);
+}
+
+static unsigned long
+bare_pdfium__label_text(void *context, void *buffer, unsigned long bytes) {
+  bare_pdfium_string_source_t *source = (bare_pdfium_string_source_t *) context;
+  return FPDF_GetPageLabel(source->doc, source->page_index, buffer, bytes);
+}
+
 static js_value_t *
 bare_pdfium_metadata(js_env_t *env, js_callback_info_t *info) {
   js_value_t *argv[1];
@@ -3099,25 +3147,23 @@ bare_pdfium_metadata(js_env_t *env, js_callback_info_t *info) {
   if (handle == NULL) return NULL;
 
   static const char *tags[] = {"Title", "Author", "Subject", "Keywords", "Creator", "Producer", "CreationDate", "ModDate"};
-  static const char *names[] = {"title", "author", "subject", "keywords", "creator", "producer", "creationDate", "modDate"};
+  bare_pdfium_string_buffer_t buffers[8];
   bare_pdfium_string_t values[8];
 
   bare_pdfium__lock();
   for (int i = 0; i < 8; i++) {
-    unsigned long bytes = FPDF_GetMetaText(handle->doc, tags[i], NULL, 0);
-    unsigned short *buffer = bytes > 2 ? malloc(bytes) : NULL;
-    if (buffer) FPDF_GetMetaText(handle->doc, tags[i], buffer, bytes);
-    values[i] = bare_pdfium__utf16_bytes(buffer ? bytes : 0, buffer);
+    bare_pdfium_string_source_t source = {.doc = handle->doc, .tag = tags[i]};
+    values[i] = bare_pdfium__read_string(&buffers[i], bare_pdfium__meta_text, &source);
   }
   bare_pdfium__unlock();
 
   js_value_t *result;
-  int err = js_create_object(env, &result);
+  int err = js_create_array_with_length(env, 8, &result);
   assert(err == 0);
-  for (int i = 0; i < 8; i++) {
-    err = js_set_named_property(env, result, names[i], bare_pdfium__string_or_null(env, values[i]));
+  for (uint32_t i = 0; i < 8; i++) {
+    err = js_set_element(env, result, i, bare_pdfium__string_or_null(env, values[i]));
     assert(err == 0);
-    free(values[i].text);
+    free(buffers[i].heap);
   }
   return result;
 }
@@ -3131,15 +3177,14 @@ bare_pdfium_page_label(js_env_t *env, js_callback_info_t *info) {
   int err = js_get_value_int32(env, argv[1], &page_index);
   assert(err == 0);
 
+  bare_pdfium_string_buffer_t buffer;
+  bare_pdfium_string_source_t source = {.doc = handle->doc, .page_index = page_index};
   bare_pdfium__lock();
-  unsigned long bytes = FPDF_GetPageLabel(handle->doc, page_index, NULL, 0);
-  unsigned short *buffer = bytes > 2 ? malloc(bytes) : NULL;
-  if (buffer) FPDF_GetPageLabel(handle->doc, page_index, buffer, bytes);
+  bare_pdfium_string_t label = bare_pdfium__read_string(&buffer, bare_pdfium__label_text, &source);
   bare_pdfium__unlock();
 
-  bare_pdfium_string_t label = bare_pdfium__utf16_bytes(buffer ? bytes : 0, buffer);
   js_value_t *result = bare_pdfium__string_or_null(env, label);
-  free(label.text);
+  free(buffer.heap);
   return result;
 }
 
@@ -3169,8 +3214,8 @@ bare_pdfium_page_rotation(js_env_t *env, js_callback_info_t *info) {
 
 static js_value_t *
 bare_pdfium_page_box(js_env_t *env, js_callback_info_t *info) {
-  js_value_t *argv[2];
-  bare_pdfium_doc_t *handle = bare_pdfium__read_args(env, info, 2, argv);
+  js_value_t *argv[3];
+  bare_pdfium_doc_t *handle = bare_pdfium__read_args(env, info, 3, argv);
   if (handle == NULL) return NULL;
   int32_t page_index;
   int err = js_get_value_int32(env, argv[1], &page_index);
@@ -3187,22 +3232,49 @@ bare_pdfium_page_box(js_env_t *env, js_callback_info_t *info) {
   }
 
   bare_pdfium_box_t box = {rect.left, rect.bottom, rect.right, rect.top};
-  return bare_pdfium__box_value(env, &box);
+  bare_pdfium__box_numbers(&box, bare_pdfium__doubles(env, argv[2]));
+  return NULL;
 }
 
 static const size_t BARE_PDFIUM_MAX_OUTLINE = 65536;
 static const int BARE_PDFIUM_MAX_OUTLINE_DEPTH = 64;
 
 typedef struct {
-  bare_pdfium_string_t title;
-  int page;
-  long parent;
-} bare_pdfium_bookmark_t;
-
-typedef struct {
-  bare_pdfium_bookmark_t *items;
+  unsigned short *units;
   size_t count;
   size_t capacity;
+  bool failed;
+} bare_pdfium_text_t;
+
+static void
+bare_pdfium__text_append(bare_pdfium_text_t *text, const unsigned short *units, size_t count) {
+  if (text->failed || count == 0) return;
+  if (text->count + count > text->capacity) {
+    size_t capacity = text->capacity ? text->capacity : 256;
+    while (capacity < text->count + count)
+      capacity *= 2;
+    unsigned short *grown = realloc(text->units, capacity * sizeof(unsigned short));
+    if (grown == NULL) {
+      text->failed = true;
+      return;
+    }
+    text->units = grown;
+    text->capacity = capacity;
+  }
+  memcpy(text->units + text->count, units, count * sizeof(unsigned short));
+  text->count += count;
+}
+
+static js_value_t *
+bare_pdfium__text_value(js_env_t *env, const bare_pdfium_text_t *text) {
+  return bare_pdfium__text_result(env, text->units, text->count);
+}
+
+typedef struct {
+  int32_t *items;
+  size_t count;
+  size_t capacity;
+  bare_pdfium_text_t titles;
 } bare_pdfium_outline_t;
 
 static int
@@ -3211,26 +3283,31 @@ bare_pdfium__dest_page(FPDF_DOCUMENT doc, FPDF_DEST dest, FPDF_ACTION action) {
   return dest ? FPDFDest_GetDestPageIndex(doc, dest) : -1;
 }
 
+static unsigned long
+bare_pdfium__bookmark_title(void *context, void *buffer, unsigned long bytes) {
+  return FPDFBookmark_GetTitle((FPDF_BOOKMARK) context, buffer, bytes);
+}
+
 static void
-bare_pdfium__walk_outline(FPDF_DOCUMENT doc, FPDF_BOOKMARK parent, long parent_index, int depth, bare_pdfium_outline_t *outline) {
+bare_pdfium__walk_outline(FPDF_DOCUMENT doc, FPDF_BOOKMARK parent, int32_t parent_index, int depth, bare_pdfium_outline_t *outline) {
   if (depth >= BARE_PDFIUM_MAX_OUTLINE_DEPTH) return;
   for (FPDF_BOOKMARK bookmark = FPDFBookmark_GetFirstChild(doc, parent); bookmark && outline->count < BARE_PDFIUM_MAX_OUTLINE; bookmark = FPDFBookmark_GetNextSibling(doc, bookmark)) {
     if (outline->count == outline->capacity) {
       size_t capacity = outline->capacity ? outline->capacity * 2 : 32;
-      bare_pdfium_bookmark_t *items = realloc(outline->items, capacity * sizeof(bare_pdfium_bookmark_t));
+      int32_t *items = realloc(outline->items, capacity * 3 * sizeof(int32_t));
       if (items == NULL) return;
       outline->items = items;
       outline->capacity = capacity;
     }
-    unsigned long bytes = FPDFBookmark_GetTitle(bookmark, NULL, 0);
-    unsigned short *buffer = bytes > 2 ? malloc(bytes) : NULL;
-    if (buffer) FPDFBookmark_GetTitle(bookmark, buffer, bytes);
-    long index = (long) outline->count++;
-    outline->items[index] = (bare_pdfium_bookmark_t){
-      .title = bare_pdfium__utf16_bytes(buffer ? bytes : 0, buffer),
-      .page = bare_pdfium__dest_page(doc, FPDFBookmark_GetDest(doc, bookmark), FPDFBookmark_GetAction(bookmark)),
-      .parent = parent_index,
-    };
+    bare_pdfium_string_buffer_t buffer;
+    bare_pdfium_string_t title = bare_pdfium__read_string(&buffer, bare_pdfium__bookmark_title, bookmark);
+    bare_pdfium__text_append(&outline->titles, title.text, title.units);
+    free(buffer.heap);
+    int32_t index = (int32_t) outline->count++;
+    int32_t *item = outline->items + (size_t) index * 3;
+    item[0] = bare_pdfium__dest_page(doc, FPDFBookmark_GetDest(doc, bookmark), FPDFBookmark_GetAction(bookmark));
+    item[1] = parent_index;
+    item[2] = outline->titles.failed ? 0 : (int32_t) title.units;
     bare_pdfium__walk_outline(doc, bookmark, index, depth + 1, outline);
   }
 }
@@ -3247,34 +3324,19 @@ bare_pdfium_outline(js_env_t *env, js_callback_info_t *info) {
   bare_pdfium__unlock();
 
   int err;
-  js_value_t *root;
-  err = js_create_array(env, &root);
+  js_value_t *result;
+  err = js_create_array_with_length(env, 2, &result);
   assert(err == 0);
-  js_value_t **children = outline.count ? malloc(outline.count * sizeof(js_value_t *)) : NULL;
-  for (size_t i = 0; i < outline.count; i++) {
-    bare_pdfium_bookmark_t *item = &outline.items[i];
-    js_value_t *node;
-    err = js_create_object(env, &node);
-    assert(err == 0);
-    err = js_set_named_property(env, node, "title", bare_pdfium__text_result(env, item->title.text, item->title.units));
-    assert(err == 0);
-    err = js_set_named_property(env, node, "page", bare_pdfium__int_or_null(env, item->page));
-    assert(err == 0);
-    err = js_create_array(env, &children[i]);
-    assert(err == 0);
-    err = js_set_named_property(env, node, "children", children[i]);
-    assert(err == 0);
-    js_value_t *list = item->parent < 0 ? root : children[item->parent];
-    uint32_t length;
-    err = js_get_array_length(env, list, &length);
-    assert(err == 0);
-    err = js_set_element(env, list, length, node);
-    assert(err == 0);
-    free(item->title.text);
-  }
-  free(children);
+  void *data;
+  js_value_t *items = bare_pdfium__typedarray(env, js_int32array, sizeof(int32_t), outline.count * 3, &data);
+  if (outline.count) memcpy(data, outline.items, outline.count * 3 * sizeof(int32_t));
+  err = js_set_element(env, result, 0, items);
+  assert(err == 0);
+  err = js_set_element(env, result, 1, bare_pdfium__text_value(env, &outline.titles));
+  assert(err == 0);
   free(outline.items);
-  return root;
+  free(outline.titles.units);
+  return result;
 }
 
 typedef struct {
@@ -3328,18 +3390,20 @@ bare_pdfium_links(js_env_t *env, js_callback_info_t *info) {
   bare_pdfium__unlock();
 
   js_value_t *result;
-  err = js_create_array(env, &result);
+  err = js_create_array_with_length(env, count + 1, &result);
+  assert(err == 0);
+  void *data;
+  js_value_t *numbers = bare_pdfium__typedarray(env, js_float64array, sizeof(double), count * 5, &data);
+  err = js_set_element(env, result, 0, numbers);
   assert(err == 0);
   for (size_t i = 0; i < count; i++) {
-    js_value_t *item = bare_pdfium__box_value(env, &links[i].box);
+    double *out = (double *) data + i * 5;
+    bare_pdfium__box_numbers(&links[i].box, out);
+    out[4] = links[i].page;
     js_value_t *uri;
     err = links[i].uri ? js_create_string_utf8(env, (const utf8_t *) links[i].uri, strlen(links[i].uri), &uri) : js_get_null(env, &uri);
     assert(err == 0);
-    err = js_set_named_property(env, item, "uri", uri);
-    assert(err == 0);
-    err = js_set_named_property(env, item, "page", bare_pdfium__int_or_null(env, links[i].page));
-    assert(err == 0);
-    err = js_set_element(env, result, (uint32_t) i, item);
+    err = js_set_element(env, result, (uint32_t) i + 1, uri);
     assert(err == 0);
     free(links[i].uri);
   }
@@ -3348,33 +3412,26 @@ bare_pdfium_links(js_env_t *env, js_callback_info_t *info) {
 }
 
 typedef struct {
-  int index;
-  int length;
-  size_t first_rect;
-  size_t rect_count;
-  bare_pdfium_string_t text;
-} bare_pdfium_hit_t;
-
-typedef struct {
-  bare_pdfium_hit_t *hits;
+  int32_t *hits;
   size_t hit_count, hit_capacity;
   bare_pdfium_box_t *rects;
   size_t rect_count, rect_capacity;
-  bool failed;
 } bare_pdfium_hits_t;
 
 static bool
 bare_pdfium__add_hit(bare_pdfium_hits_t *hits, FPDF_TEXTPAGE text_page, int index, int length) {
   if (hits->hit_count == hits->hit_capacity) {
     size_t capacity = hits->hit_capacity ? hits->hit_capacity * 2 : 16;
-    bare_pdfium_hit_t *grown = realloc(hits->hits, capacity * sizeof(bare_pdfium_hit_t));
+    int32_t *grown = realloc(hits->hits, capacity * 3 * sizeof(int32_t));
     if (grown == NULL) return false;
     hits->hits = grown;
     hits->hit_capacity = capacity;
   }
   int rects = FPDFText_CountRects(text_page, index, length);
-  bare_pdfium_hit_t *hit = &hits->hits[hits->hit_count++];
-  *hit = (bare_pdfium_hit_t){.index = index, .length = length, .first_rect = hits->rect_count, .rect_count = 0, .text = {NULL, 0}};
+  int32_t *hit = hits->hits + hits->hit_count++ * 3;
+  hit[0] = index;
+  hit[1] = length;
+  hit[2] = 0;
   for (int r = 0; r < rects; r++) {
     double left, top, right, bottom;
     if (!FPDFText_GetRect(text_page, r, &left, &top, &right, &bottom)) continue;
@@ -3386,49 +3443,17 @@ bare_pdfium__add_hit(bare_pdfium_hits_t *hits, FPDF_TEXTPAGE text_page, int inde
       hits->rect_capacity = capacity;
     }
     hits->rects[hits->rect_count++] = (bare_pdfium_box_t){fmin(left, right), fmin(bottom, top), fmax(left, right), fmax(bottom, top)};
-    hit->rect_count++;
+    hit[2]++;
   }
   return true;
 }
 
 static js_value_t *
-bare_pdfium__hits_value(js_env_t *env, bare_pdfium_hits_t *hits, bool spans) {
-  int err;
-  js_value_t *result;
-  err = js_create_array(env, &result);
-  assert(err == 0);
-  uint32_t out = 0;
-  for (size_t i = 0; i < hits->hit_count; i++) {
-    bare_pdfium_hit_t *hit = &hits->hits[i];
-    if (spans) {
-      if (hit->rect_count == 0) continue;
-      js_value_t *item = bare_pdfium__box_value(env, &hits->rects[hit->first_rect]);
-      err = js_set_named_property(env, item, "text", bare_pdfium__text_result(env, hit->text.text, hit->text.units));
-      assert(err == 0);
-      err = js_set_element(env, result, out++, item);
-      assert(err == 0);
-    } else {
-      js_value_t *item;
-      err = js_create_object(env, &item);
-      assert(err == 0);
-      bare_pdfium__set_int(env, item, "index", hit->index);
-      bare_pdfium__set_int(env, item, "length", hit->length);
-      js_value_t *rects;
-      err = js_create_array(env, &rects);
-      assert(err == 0);
-      for (size_t r = 0; r < hit->rect_count; r++) {
-        err = js_set_element(env, rects, (uint32_t) r, bare_pdfium__box_value(env, &hits->rects[hit->first_rect + r]));
-        assert(err == 0);
-      }
-      err = js_set_named_property(env, item, "rects", rects);
-      assert(err == 0);
-      err = js_set_element(env, result, out++, item);
-      assert(err == 0);
-    }
-    free(hit->text.text);
-  }
-  free(hits->hits);
-  free(hits->rects);
+bare_pdfium__boxes_value(js_env_t *env, const bare_pdfium_box_t *boxes, size_t count) {
+  void *data;
+  js_value_t *result = bare_pdfium__typedarray(env, js_float64array, sizeof(double), count * 4, &data);
+  for (size_t i = 0; i < count; i++)
+    bare_pdfium__box_numbers(&boxes[i], (double *) data + i * 4);
   return result;
 }
 
@@ -3465,13 +3490,84 @@ bare_pdfium_find_text(js_env_t *env, js_callback_info_t *info) {
   bare_pdfium__unlock();
   free(query);
 
+  js_value_t *result = NULL;
   if (error) {
-    free(hits.hits);
-    free(hits.rects);
     bare_pdfium__throw(env, error);
-    return NULL;
+  } else {
+    err = js_create_array_with_length(env, 2, &result);
+    assert(err == 0);
+    void *data;
+    js_value_t *items = bare_pdfium__typedarray(env, js_int32array, sizeof(int32_t), hits.hit_count * 3, &data);
+    if (hits.hit_count) memcpy(data, hits.hits, hits.hit_count * 3 * sizeof(int32_t));
+    err = js_set_element(env, result, 0, items);
+    assert(err == 0);
+    err = js_set_element(env, result, 1, bare_pdfium__boxes_value(env, hits.rects, hits.rect_count));
+    assert(err == 0);
   }
-  return bare_pdfium__hits_value(env, &hits, false);
+  free(hits.hits);
+  free(hits.rects);
+  return result;
+}
+
+typedef struct {
+  float left, right, bottom, top, y;
+  uint32_t unicode;
+} bare_pdfium_glyph_t;
+
+static bool
+bare_pdfium__overlaps(const bare_pdfium_glyph_t *glyph, float left, float bottom, float right, float top) {
+  float l = left < glyph->left ? glyph->left : left;
+  float b = bottom < glyph->bottom ? glyph->bottom : bottom;
+  float r = glyph->right < right ? glyph->right : right;
+  float t = glyph->top < top ? glyph->top : top;
+  if (l > r || b > t) return false;
+  return !(l >= r || b >= t);
+}
+
+static void
+bare_pdfium__append_unicode(bare_pdfium_text_t *text, uint32_t unicode) {
+  unsigned short units[2];
+  if (unicode >= 0x10000 && unicode <= 0x10ffff) {
+    unicode -= 0x10000;
+    units[0] = (unsigned short) (0xd800 | ((unicode >> 10) & 0x3ff));
+    units[1] = (unsigned short) (0xdc00 | (unicode & 0x3ff));
+    bare_pdfium__text_append(text, units, 2);
+  } else {
+    units[0] = (unsigned short) unicode;
+    bare_pdfium__text_append(text, units, 1);
+  }
+}
+
+static size_t
+bare_pdfium__span_text(const bare_pdfium_glyph_t *glyphs, int count, float left, float bottom, float right, float top, bare_pdfium_text_t *text) {
+  static const unsigned short line_break[2] = {'\r', '\n'};
+  static const unsigned short space[1] = {' '};
+  size_t start = text->count;
+  float posy = 0;
+  bool contains_previous = false;
+  bool add_line_feed = false;
+  for (int i = 0; i < count; i++) {
+    const bare_pdfium_glyph_t *glyph = &glyphs[i];
+    if (bare_pdfium__overlaps(glyph, left, bottom, right, top)) {
+      if (fabsf(posy - glyph->y) > 0 && !contains_previous && add_line_feed) {
+        posy = glyph->y;
+        if (text->count > start) bare_pdfium__text_append(text, line_break, 2);
+      }
+      contains_previous = true;
+      add_line_feed = false;
+      if (glyph->unicode) bare_pdfium__append_unicode(text, glyph->unicode);
+    } else if (glyph->unicode == ' ') {
+      if (contains_previous) {
+        bare_pdfium__text_append(text, space, 1);
+        contains_previous = false;
+        add_line_feed = false;
+      }
+    } else {
+      contains_previous = false;
+      add_line_feed = true;
+    }
+  }
+  return text->count - start;
 }
 
 static js_value_t *
@@ -3483,7 +3579,10 @@ bare_pdfium_text_spans(js_env_t *env, js_callback_info_t *info) {
   int err = js_get_value_int32(env, argv[1], &page_index);
   assert(err == 0);
 
-  bare_pdfium_hits_t hits = {0};
+  bare_pdfium_box_t *boxes = NULL;
+  int32_t *lengths = NULL;
+  size_t spans = 0;
+  bare_pdfium_text_t text = {0};
   const char *error = NULL;
   bare_pdfium__lock();
   FPDF_PAGE page = bare_pdfium__page(handle, page_index);
@@ -3491,40 +3590,69 @@ bare_pdfium_text_spans(js_env_t *env, js_callback_info_t *info) {
   if (text_page == NULL) {
     error = BARE_PDFIUM_E_PAGE;
   } else {
+    int count = FPDFText_CountChars(text_page);
     int rects = FPDFText_CountRects(text_page, 0, -1);
+    bare_pdfium_glyph_t *glyphs = count > 0 ? malloc((size_t) count * sizeof(bare_pdfium_glyph_t)) : NULL;
+    if (rects > 0) {
+      boxes = malloc((size_t) rects * sizeof(bare_pdfium_box_t));
+      lengths = malloc((size_t) rects * sizeof(int32_t));
+    }
+    if ((count > 0 && glyphs == NULL) || (rects > 0 && (boxes == NULL || lengths == NULL))) error = BARE_PDFIUM_E_MEMORY;
+    for (int i = 0; i < count && error == NULL; i++) {
+      double left = 0, right = 0, bottom = 0, top = 0, x = 0, y = 0;
+      FPDFText_GetCharBox(text_page, i, &left, &right, &bottom, &top);
+      FPDFText_GetCharOrigin(text_page, i, &x, &y);
+      bare_pdfium_glyph_t *glyph = &glyphs[i];
+      glyph->left = (float) (left > right ? right : left);
+      glyph->right = (float) (left > right ? left : right);
+      glyph->bottom = (float) (bottom > top ? top : bottom);
+      glyph->top = (float) (bottom > top ? bottom : top);
+      glyph->y = (float) y;
+      glyph->unicode = FPDFText_GetUnicode(text_page, i);
+    }
     for (int r = 0; r < rects && error == NULL; r++) {
       double left, top, right, bottom;
       if (!FPDFText_GetRect(text_page, r, &left, &top, &right, &bottom)) continue;
-      int units = FPDFText_GetBoundedText(text_page, left, top, right, bottom, NULL, 0);
-      if (hits.hit_count == hits.hit_capacity) {
-        size_t capacity = hits.hit_capacity ? hits.hit_capacity * 2 : 64;
-        bare_pdfium_hit_t *grown = realloc(hits.hits, capacity * sizeof(bare_pdfium_hit_t));
-        bare_pdfium_box_t *boxes = grown ? realloc(hits.rects, capacity * sizeof(bare_pdfium_box_t)) : NULL;
-        if (grown) hits.hits = grown;
-        if (boxes) hits.rects = boxes;
-        if (grown == NULL || boxes == NULL) {
-          error = BARE_PDFIUM_E_MEMORY;
-          break;
-        }
-        hits.hit_capacity = hits.rect_capacity = capacity;
+      float l = (float) left, b = (float) bottom, rt = (float) right, t = (float) top;
+      if (l > rt) {
+        float swap = l;
+        l = rt;
+        rt = swap;
       }
-      unsigned short *buffer = units > 0 ? malloc((size_t) (units + 1) * sizeof(unsigned short)) : NULL;
-      if (buffer) FPDFText_GetBoundedText(text_page, left, top, right, bottom, buffer, units + 1);
-      hits.rects[hits.rect_count] = (bare_pdfium_box_t){fmin(left, right), fmin(bottom, top), fmax(left, right), fmax(bottom, top)};
-      hits.hits[hits.hit_count++] = (bare_pdfium_hit_t){.first_rect = hits.rect_count++, .rect_count = 1, .text = {buffer, buffer ? (size_t) units : 0}};
+      if (b > t) {
+        float swap = b;
+        b = t;
+        t = swap;
+      }
+      boxes[spans] = (bare_pdfium_box_t){fmin(left, right), fmin(bottom, top), fmax(left, right), fmax(bottom, top)};
+      lengths[spans] = (int32_t) bare_pdfium__span_text(glyphs, count, l, b, rt, t, &text);
+      spans++;
     }
+    free(glyphs);
+    if (text.failed) error = BARE_PDFIUM_E_MEMORY;
   }
   bare_pdfium__unlock();
 
+  js_value_t *result = NULL;
   if (error) {
-    for (size_t i = 0; i < hits.hit_count; i++)
-      free(hits.hits[i].text.text);
-    free(hits.hits);
-    free(hits.rects);
     bare_pdfium__throw(env, error);
-    return NULL;
+  } else {
+    err = js_create_array_with_length(env, 3, &result);
+    assert(err == 0);
+    err = js_set_element(env, result, 0, bare_pdfium__boxes_value(env, boxes, spans));
+    assert(err == 0);
+    void *data;
+    js_value_t *counts = bare_pdfium__typedarray(env, js_int32array, sizeof(int32_t), spans, &data);
+    if (spans) memcpy(data, lengths, spans * sizeof(int32_t));
+    err = js_set_element(env, result, 1, counts);
+    assert(err == 0);
+    err = js_set_element(env, result, 2, bare_pdfium__text_value(env, &text));
+    assert(err == 0);
   }
-  return bare_pdfium__hits_value(env, &hits, true);
+  free(boxes);
+  free(lengths);
+  free(text.units);
+  return result;
 }
 
 // One box per UTF-16 unit of FPDFText_GetText's output, which leaves out the characters
@@ -3752,7 +3880,7 @@ bare_pdfium_exports(js_env_t *env, js_value_t *exports) {
   V("fillFormAsync", bare_pdfium_fill_form_async)
   V("newPage", bare_pdfium_new_page)
   V("loadFont", bare_pdfium_load_font)
-  V("measure", bare_pdfium_measure)
+  V("glyphWidth", bare_pdfium_glyph_width)
   V("fontMetrics", bare_pdfium_font_metrics)
   V("draw", bare_pdfium_draw)
   V("drawAsync", bare_pdfium_draw_async)
@@ -3789,6 +3917,7 @@ bare_pdfium_exports(js_env_t *env, js_value_t *exports) {
   V("DRAW_LINE", BARE_PDFIUM_DRAW_LINE)
   V("DRAW_IMAGE", BARE_PDFIUM_DRAW_IMAGE)
   V("DRAW_LINK", BARE_PDFIUM_DRAW_LINK)
+  V("DRAW_FIELDS", BARE_PDFIUM_ITEM_FIELDS)
   V("MATCH_CASE", FPDF_MATCHCASE)
   V("MATCH_WHOLE_WORD", FPDF_MATCHWHOLEWORD)
 #undef V
