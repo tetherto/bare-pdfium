@@ -27,7 +27,7 @@ index af43639..ed2402e 100644
 +
 +  auto pPage = pdfium::MakeRetain<CPDF_Page>(doc, std::move(dict));
 +  return FPDFPageFromIPDFPage(pPage.Leak());
-+#endif  // PDF_ENABLE_XFA
++#endif
 +}
 +
  FPDF_EXPORT float FPDF_CALLCONV FPDF_GetPageWidthF(FPDF_PAGE page) {

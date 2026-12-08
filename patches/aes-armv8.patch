@@ -71,7 +71,7 @@ index f793917..7c5fbb5 100644
 +  }
 +  return veorq_u8(vaesdq_u8(block, keys[rounds - 1]), keys[rounds]);
 +}
-+#endif  // defined(FX_CRYPT_AES_ARMV8)
++#endif
 +
  }  // namespace
  
@@ -101,7 +101,7 @@ index f793917..7c5fbb5 100644
      }
    }
    fxcrt::Copy(iv, pdfium::span(ctx->iv).first<4u>());
-+#endif  // defined(FX_CRYPT_AES_ARMV8)
++#endif
  }
  
  void CRYPT_AESEncrypt(CRYPT_aes_context* ctx,
@@ -128,5 +128,5 @@ index f793917..7c5fbb5 100644
        dest = dest.subspan(4u);
      }
    }
-+#endif  // defined(FX_CRYPT_AES_ARMV8)
++#endif
  }
