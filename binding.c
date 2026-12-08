@@ -3934,6 +3934,312 @@ bare_pdfium_load_image(js_env_t *env, js_callback_info_t *info) {
   return result;
 }
 
+#define BARE_PDFIUM_PNG_MAX_SIDE     1000000
+#define BARE_PDFIUM_PNG_MAX_PIXELS   40000000
+#define BARE_PDFIUM_PNG_BATCH_BYTES  (128u * 1024 * 1024)
+#define BARE_PDFIUM_PNG_MAX_THREADS  8
+#define BARE_PDFIUM_PNG_HEADER_BYTES 33
+
+typedef struct {
+  const uint8_t *data;
+  size_t len;
+  uint32_t width;
+  uint32_t height;
+  uint8_t channels;
+  uint8_t *pixels;
+  bool chosen;
+} bare_pdfium_png_t;
+
+typedef struct {
+  bare_pdfium_png_t *items;
+  size_t count;
+  size_t next;
+} bare_pdfium_png_batch_t;
+
+static inline uint32_t
+bare_pdfium__png_u32(const uint8_t *bytes) {
+  return ((uint32_t) bytes[0] << 24) | ((uint32_t) bytes[1] << 16) | ((uint32_t) bytes[2] << 8) | bytes[3];
+}
+
+static bool
+bare_pdfium__png_header(bare_pdfium_png_t *png) {
+  static const uint8_t signature[8] = {0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0x0a};
+  const uint8_t *data = png->data;
+  if (data == NULL || png->len < BARE_PDFIUM_PNG_HEADER_BYTES + 12) return false;
+  if (memcmp(data, signature, 8) != 0) return false;
+  if (bare_pdfium__png_u32(data + 8) != 13 || memcmp(data + 12, "IHDR", 4) != 0) return false;
+  if (FPDF_Crc32(data + 12, 17) != bare_pdfium__png_u32(data + 29)) return false;
+
+  uint32_t width = bare_pdfium__png_u32(data + 16);
+  uint32_t height = bare_pdfium__png_u32(data + 20);
+  if (width == 0 || height == 0 || width > BARE_PDFIUM_PNG_MAX_SIDE || height > BARE_PDFIUM_PNG_MAX_SIDE) return false;
+  if ((uint64_t) width * height > BARE_PDFIUM_PNG_MAX_PIXELS) return false;
+  if (data[24] != 8 || (data[25] != 2 && data[25] != 6)) return false;
+  if (data[26] != 0 || data[27] != 0 || data[28] != 0) return false;
+
+  png->width = width;
+  png->height = height;
+  png->channels = data[25] == 2 ? 3 : 4;
+  return true;
+}
+
+static inline uint8_t
+bare_pdfium__png_paeth(uint8_t left, uint8_t up, uint8_t corner) {
+  int estimate = (int) left + up - corner;
+  int from_left = abs(estimate - left);
+  int from_up = abs(estimate - up);
+  int from_corner = abs(estimate - corner);
+  if (from_left <= from_up && from_left <= from_corner) return left;
+  return from_up <= from_corner ? up : corner;
+}
+
+static bool
+bare_pdfium__png_unfilter(uint8_t *raw, size_t row, uint32_t height, size_t step) {
+  const uint8_t *prior = NULL;
+  for (uint32_t y = 0; y < height; y++) {
+    uint8_t *line = raw + (size_t) y * (row + 1);
+    uint8_t *cur = line + 1;
+    switch (line[0]) {
+    case 0:
+      break;
+    case 1:
+      for (size_t i = step; i < row; i++)
+        cur[i] = (uint8_t) (cur[i] + cur[i - step]);
+      break;
+    case 2:
+      if (prior) {
+        for (size_t i = 0; i < row; i++)
+          cur[i] = (uint8_t) (cur[i] + prior[i]);
+      }
+      break;
+    case 3:
+      for (size_t i = 0; i < row; i++) {
+        unsigned left = i >= step ? cur[i - step] : 0;
+        unsigned up = prior ? prior[i] : 0;
+        cur[i] = (uint8_t) (cur[i] + ((left + up) >> 1));
+      }
+      break;
+    case 4:
+      for (size_t i = 0; i < row; i++) {
+        uint8_t left = i >= step ? cur[i - step] : 0;
+        uint8_t up = prior ? prior[i] : 0;
+        uint8_t corner = i >= step && prior ? prior[i - step] : 0;
+        cur[i] = (uint8_t) (cur[i] + bare_pdfium__png_paeth(left, up, corner));
+      }
+      break;
+    default:
+      return false;
+    }
+    prior = cur;
+  }
+  return true;
+}
+
+static bool
+bare_pdfium__png_decode(bare_pdfium_png_t *png) {
+  const uint8_t *data = png->data;
+  size_t len = png->len;
+
+  size_t capacity = 0, segments = 0;
+  const void **starts = NULL;
+  unsigned long *sizes = NULL;
+  uint8_t *buffer = NULL;
+  bool seen = false, closed = false, ended = false, decoded = false;
+
+  size_t pos = BARE_PDFIUM_PNG_HEADER_BYTES;
+  while (pos < len) {
+    if (ended || len - pos < 12) goto done;
+    uint32_t size = bare_pdfium__png_u32(data + pos);
+    const uint8_t *type = data + pos + 4;
+    if (size > len - pos - 12) goto done;
+    for (int i = 0; i < 4; i++) {
+      uint8_t letter = type[i] | 0x20;
+      if (letter < 'a' || letter > 'z') goto done;
+    }
+    if (FPDF_Crc32(type, (unsigned long) size + 4) != bare_pdfium__png_u32(type + 4 + size)) goto done;
+
+    if (memcmp(type, "IDAT", 4) == 0) {
+      if (closed) goto done;
+      seen = true;
+      if (segments == capacity) {
+        size_t grown = capacity ? capacity * 2 : 8;
+        const void **next_starts = realloc(starts, grown * sizeof(*starts));
+        if (next_starts == NULL) goto done;
+        starts = next_starts;
+        unsigned long *next_sizes = realloc(sizes, grown * sizeof(*sizes));
+        if (next_sizes == NULL) goto done;
+        sizes = next_sizes;
+        capacity = grown;
+      }
+      starts[segments] = type + 4;
+      sizes[segments] = size;
+      segments++;
+    } else {
+      if (seen) closed = true;
+      if (memcmp(type, "IEND", 4) == 0) {
+        if (size != 0) goto done;
+        ended = true;
+      } else if ((type[0] & 0x20) == 0 || memcmp(type, "tRNS", 4) == 0) {
+        goto done;
+      }
+    }
+    pos += 12 + (size_t) size;
+  }
+  if (!ended || !seen) goto done;
+
+  size_t row = (size_t) png->width * png->channels;
+  size_t raw_size = (row + 1) * png->height;
+  size_t rgba_size = (size_t) png->width * png->height * 4;
+  size_t buffer_size = raw_size > rgba_size ? raw_size : rgba_size;
+  buffer = malloc(buffer_size);
+  if (buffer == NULL) goto done;
+
+  uint8_t *raw = buffer + (buffer_size - raw_size);
+  if (!FPDF_InflateSegments(starts, sizes, (unsigned long) segments, raw, (unsigned long) raw_size)) goto done;
+  if (!bare_pdfium__png_unfilter(raw, row, png->height, png->channels)) goto done;
+
+  if (png->channels == 4) {
+    for (uint32_t y = 0; y < png->height; y++)
+      memmove(buffer + (size_t) y * row, raw + (size_t) y * (row + 1) + 1, row);
+  } else {
+    uint8_t *out = buffer;
+    for (uint32_t y = 0; y < png->height; y++) {
+      const uint8_t *in = raw + (size_t) y * (row + 1) + 1;
+      for (uint32_t x = 0; x < png->width; x++) {
+        uint8_t red = in[0], green = in[1], blue = in[2];
+        out[0] = red;
+        out[1] = green;
+        out[2] = blue;
+        out[3] = 0xff;
+        in += 3;
+        out += 4;
+      }
+    }
+  }
+
+  png->pixels = buffer;
+  buffer = NULL;
+  decoded = true;
+
+done:
+  free(buffer);
+  free(starts);
+  free(sizes);
+  return decoded;
+}
+
+static void
+bare_pdfium__png_work(void *data) {
+  bare_pdfium_png_batch_t *batch = (bare_pdfium_png_batch_t *) data;
+  for (;;) {
+    size_t i = __atomic_fetch_add(&batch->next, 1, __ATOMIC_RELAXED);
+    if (i >= batch->count) return;
+    bare_pdfium_png_t *png = &batch->items[i];
+    if (png->chosen) bare_pdfium__png_decode(png);
+  }
+}
+
+static js_value_t *
+bare_pdfium_decode_pngs(js_env_t *env, js_callback_info_t *info) {
+  int err;
+
+  size_t argc = 1;
+  js_value_t *argv[1];
+
+  err = js_get_callback_info(env, info, &argc, argv, NULL, NULL);
+  assert(err == 0);
+
+  uint32_t count;
+  err = js_get_array_length(env, argv[0], &count);
+  assert(err == 0);
+
+  js_value_t *result;
+  err = js_create_array_with_length(env, count, &result);
+  assert(err == 0);
+
+  bare_pdfium_png_t *items = count > 0 ? calloc(count, sizeof(bare_pdfium_png_t)) : NULL;
+  size_t chosen = 0;
+  uint64_t budget = BARE_PDFIUM_PNG_BATCH_BYTES;
+  for (uint32_t i = 0; items != NULL && i < count; i++) {
+    js_value_t *element;
+    err = js_get_element(env, argv[0], i, &element);
+    assert(err == 0);
+
+    bool is_typedarray;
+    err = js_is_typedarray(env, element, &is_typedarray);
+    assert(err == 0);
+    if (!is_typedarray) continue;
+
+    void *data;
+    size_t len;
+    err = js_get_typedarray_info(env, element, NULL, &data, &len, NULL, NULL);
+    assert(err == 0);
+
+    bare_pdfium_png_t *png = &items[i];
+    png->data = (const uint8_t *) data;
+    png->len = len;
+    if (!bare_pdfium__png_header(png)) continue;
+
+    uint64_t bytes = (uint64_t) png->width * png->height * 4 + png->height;
+    if (chosen > 0 && bytes > budget) continue;
+    budget = bytes > budget ? 0 : budget - bytes;
+    png->chosen = true;
+    chosen++;
+  }
+
+  if (chosen > 0) {
+    bare_pdfium__lock();
+    bare_pdfium__ensure_init();
+    bare_pdfium__unlock();
+
+    bare_pdfium_png_batch_t batch = {items, count, 0};
+    size_t helpers = uv_available_parallelism() / 2;
+    if (helpers > BARE_PDFIUM_PNG_MAX_THREADS) helpers = BARE_PDFIUM_PNG_MAX_THREADS;
+    if (helpers > chosen) helpers = chosen;
+    helpers = helpers > 0 ? helpers - 1 : 0;
+
+    uv_thread_t threads[BARE_PDFIUM_PNG_MAX_THREADS];
+    size_t started = 0;
+    for (size_t i = 0; i < helpers; i++) {
+      if (uv_thread_create(&threads[started], bare_pdfium__png_work, &batch) == 0) started++;
+    }
+    bare_pdfium__png_work(&batch);
+    for (size_t i = 0; i < started; i++)
+      uv_thread_join(&threads[i]);
+  }
+
+  for (uint32_t i = 0; i < count; i++) {
+    js_value_t *value;
+    bare_pdfium_png_t *png = items ? &items[i] : NULL;
+    if (png && png->pixels) {
+      js_value_t *width, *height, *buffer;
+      err = js_create_uint32(env, png->width, &width);
+      assert(err == 0);
+      err = js_create_uint32(env, png->height, &height);
+      assert(err == 0);
+      err = js_create_external_arraybuffer(env, png->pixels, (size_t) png->width * png->height * 4, bare_pdfium__finalize_buffer, NULL, &buffer);
+      assert(err == 0);
+      err = js_create_array_with_length(env, 3, &value);
+      assert(err == 0);
+      err = js_set_element(env, value, 0, width);
+      assert(err == 0);
+      err = js_set_element(env, value, 1, height);
+      assert(err == 0);
+      err = js_set_element(env, value, 2, buffer);
+      assert(err == 0);
+    } else {
+      err = js_get_null(env, &value);
+      assert(err == 0);
+    }
+    err = js_set_element(env, result, i, value);
+    assert(err == 0);
+  }
+
+  free(items);
+
+  return result;
+}
+
 static js_value_t *
 bare_pdfium_exports(js_env_t *env, js_value_t *exports) {
   int err;
@@ -3986,6 +4292,7 @@ bare_pdfium_exports(js_env_t *env, js_value_t *exports) {
   V("draw", bare_pdfium_draw)
   V("drawAsync", bare_pdfium_draw_async)
   V("loadImage", bare_pdfium_load_image)
+  V("decodePngs", bare_pdfium_decode_pngs)
   V("deletePages", bare_pdfium_delete_pages)
   V("deletePagesAsync", bare_pdfium_delete_pages_async)
   V("movePages", bare_pdfium_move_pages)
