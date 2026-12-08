@@ -1,0 +1,54 @@
+diff --git a/core/fxcrt/bytestring_pool.cpp b/core/fxcrt/bytestring_pool.cpp
+index eda2e8b..8698c93 100644
+--- a/core/fxcrt/bytestring_pool.cpp
++++ b/core/fxcrt/bytestring_pool.cpp
+@@ -8,7 +8,9 @@
+ 
+ namespace fxcrt {
+ 
+-ByteStringPool::ByteStringPool() = default;
++ByteStringPool::ByteStringPool() {
++  pool_.reserve(32);
++}
+ 
+ ByteStringPool::~ByteStringPool() = default;
+ 
+diff --git a/fpdfsdk/fpdf_editpage.cpp b/fpdfsdk/fpdf_editpage.cpp
+index 8a911ef..b620867 100644
+--- a/fpdfsdk/fpdf_editpage.cpp
++++ b/fpdfsdk/fpdf_editpage.cpp
+@@ -35,6 +35,7 @@
+ #include "core/fpdfdoc/cpdf_annot.h"
+ #include "core/fpdfdoc/cpdf_annotlist.h"
+ #include "core/fxcrt/compiler_specific.h"
++#include "core/fxcrt/fx_memcpy_wrappers.h"
+ #include "core/fxcrt/fx_extension.h"
+ #include "core/fxcrt/notreached.h"
+ #include "core/fxcrt/numerics/safe_conversions.h"
+@@ -238,9 +239,23 @@ FPDF_EXPORT FPDF_DOCUMENT FPDF_CALLCONV FPDF_CreateNewDocument() {
+   ByteString DateStr;
+   if (IsPDFSandboxPolicyEnabled(FPDF_POLICY_MACHINETIME_ACCESS)) {
+     if (FXSYS_time(&currentTime) != -1) {
+-      tm* pTM = FXSYS_localtime(&currentTime);
+-      if (pTM) {
+-        DateStr = FormatPDFDate(currentTime, *pTM);
++      static time_t formatted_time = -1;
++      static char formatted_date[32];
++      static size_t formatted_size = 0;
++      if (currentTime != formatted_time) {
++        formatted_time = -1;
++        tm* pTM = FXSYS_localtime(&currentTime);
++        if (pTM) {
++          DateStr = FormatPDFDate(currentTime, *pTM);
++          if (DateStr.GetLength() <= sizeof(formatted_date)) {
++            formatted_size = DateStr.GetLength();
++            UNSAFE_BUFFERS(FXSYS_memcpy(formatted_date, DateStr.c_str(),
++                                        formatted_size));
++            formatted_time = currentTime;
++          }
++        }
++      } else {
++        DateStr = UNSAFE_BUFFERS(ByteString(formatted_date, formatted_size));
+       }
+     }
+   }
