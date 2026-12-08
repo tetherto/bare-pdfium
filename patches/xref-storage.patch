@@ -1,0 +1,307 @@
+diff --git a/core/fpdfapi/parser/cpdf_cross_ref_table.cpp b/core/fpdfapi/parser/cpdf_cross_ref_table.cpp
+index 096ee58..8f63664 100644
+--- a/core/fpdfapi/parser/cpdf_cross_ref_table.cpp
++++ b/core/fpdfapi/parser/cpdf_cross_ref_table.cpp
+@@ -4,6 +4,7 @@
+ 
+ #include "core/fpdfapi/parser/cpdf_cross_ref_table.h"
+ 
++#include <algorithm>
+ #include <utility>
+ 
+ #include "core/fpdfapi/parser/cpdf_dictionary.h"
+@@ -43,7 +44,7 @@ bool CPDF_CrossRefTable::AddCompressed(uint32_t obj_num,
+     return false;
+   }
+ 
+-  auto& info = objects_info_[obj_num];
++  auto& info = InfoFor(obj_num);
+   if (info.gennum > 0) {
+     return true;
+   }
+@@ -58,11 +59,102 @@ bool CPDF_CrossRefTable::AddCompressed(uint32_t obj_num,
+   info.archive.obj_index = archive_obj_index;
+   info.gennum = 0;
+ 
+-  objects_info_[archive_obj_num].is_object_stream_flag = true;
++  InfoFor(archive_obj_num).is_object_stream_flag = true;
+   return true;
+ }
+ 
++CPDF_CrossRefTable::ObjectInfo* CPDF_CrossRefTable::FindAppended(
++    uint32_t obj_num) const {
++  if (appended_info_.empty()) {
++    return nullptr;
++  }
++  const uint32_t first = appended_info_.front().first;
++  if (obj_num >= first && obj_num - first < appended_info_.size()) {
++    Entry& entry = appended_info_[obj_num - first];
++    if (entry.first == obj_num) {
++      return &entry.second;
++    }
++  }
++  auto it = std::lower_bound(
++      appended_info_.begin(), appended_info_.end(), obj_num,
++      [](const Entry& entry, uint32_t number) { return entry.first < number; });
++  return it != appended_info_.end() && it->first == obj_num ? &it->second
++                                                            : nullptr;
++}
++
++void CPDF_CrossRefTable::AppendPending() const {
++  if (pending_last_) {
++    appended_info_.emplace_back(*pending_last_, ObjectInfo());
++    pending_last_.reset();
++  }
++}
++
++void CPDF_CrossRefTable::UseMap() const {
++  if (uses_map_) {
++    return;
++  }
++  uses_map_ = true;
++  for (const Entry& entry : appended_info_) {
++    objects_info_.insert(objects_info_.end(), entry);
++  }
++  if (pending_last_) {
++    objects_info_.try_emplace(objects_info_.end(), *pending_last_);
++    pending_last_.reset();
++  }
++}
++
++const std::map<uint32_t, CPDF_CrossRefTable::ObjectInfo>&
++CPDF_CrossRefTable::objects_info() const {
++  UseMap();
++  return objects_info_;
++}
++
++bool CPDF_CrossRefTable::HasObjects() const {
++  return uses_map_ ? !objects_info_.empty()
++                   : !appended_info_.empty() || pending_last_.has_value();
++}
++
++uint32_t CPDF_CrossRefTable::LastObjectNumber() const {
++  if (!HasObjects()) {
++    return 0;
++  }
++  if (uses_map_) {
++    return objects_info_.rbegin()->first;
++  }
++  return pending_last_ ? *pending_last_ : appended_info_.back().first;
++}
++
++std::optional<std::pair<uint32_t, FX_FILESIZE>>
++CPDF_CrossRefTable::FirstPositionedObject() const {
++  if (uses_map_) {
++    for (const auto& entry : objects_info_) {
++      if (entry.second.pos > 0) {
++        return std::make_pair(entry.first, entry.second.pos);
++      }
++    }
++    return std::nullopt;
++  }
++  for (const Entry& entry : appended_info_) {
++    if (entry.second.pos > 0) {
++      return std::make_pair(entry.first, entry.second.pos);
++    }
++  }
++  return std::nullopt;
++}
++
+ CPDF_CrossRefTable::ObjectInfo& CPDF_CrossRefTable::InfoFor(uint32_t obj_num) {
++  if (!uses_map_) {
++    if (pending_last_ && obj_num >= *pending_last_) {
++      AppendPending();
++    }
++    if (appended_info_.empty() || appended_info_.back().first < obj_num) {
++      return appended_info_.emplace_back(obj_num, ObjectInfo()).second;
++    }
++    if (ObjectInfo* info = FindAppended(obj_num)) {
++      return *info;
++    }
++    UseMap();
++  }
+   if (objects_info_.empty() || objects_info_.rbegin()->first < obj_num) {
+     return objects_info_.try_emplace(objects_info_.end(), obj_num)->second;
+   }
+@@ -109,19 +201,52 @@ void CPDF_CrossRefTable::SetTrailer(RetainPtr<CPDF_Dictionary> trailer,
+ 
+ const CPDF_CrossRefTable::ObjectInfo* CPDF_CrossRefTable::GetObjectInfo(
+     uint32_t obj_num) const {
++  if (!uses_map_) {
++    return pending_last_ == obj_num ? &pending_info_ : FindAppended(obj_num);
++  }
+   const auto it = objects_info_.find(obj_num);
+   return it != objects_info_.end() ? &it->second : nullptr;
+ }
+ 
+ void CPDF_CrossRefTable::Update(
+     std::unique_ptr<CPDF_CrossRefTable> new_cross_ref) {
+-  UpdateInfo(std::move(new_cross_ref->objects_info_));
++  if (new_cross_ref->HasObjects()) {
++    if (HasObjects()) {
++      UseMap();
++      new_cross_ref->UseMap();
++      UpdateInfo(std::move(new_cross_ref->objects_info_));
++    } else {
++      appended_info_ = std::move(new_cross_ref->appended_info_);
++      pending_last_ = new_cross_ref->pending_last_;
++      objects_info_ = std::move(new_cross_ref->objects_info_);
++      uses_map_ = new_cross_ref->uses_map_;
++    }
++  }
+   UpdateTrailer(std::move(new_cross_ref->trailer_));
+ }
+ 
+ void CPDF_CrossRefTable::SetObjectMapSize(uint32_t size) {
+   if (size == 0) {
+     objects_info_.clear();
++    appended_info_.clear();
++    pending_last_.reset();
++    uses_map_ = false;
++    return;
++  }
++
++  if (!uses_map_) {
++    if (pending_last_ && *pending_last_ >= size) {
++      pending_last_.reset();
++    }
++    while (!appended_info_.empty() && appended_info_.back().first >= size) {
++      appended_info_.pop_back();
++    }
++    if (pending_last_ == size - 1 ||
++        (!appended_info_.empty() && appended_info_.back().first == size - 1)) {
++      return;
++    }
++    AppendPending();
++    pending_last_ = size - 1;
+     return;
+   }
+ 
+diff --git a/core/fpdfapi/parser/cpdf_cross_ref_table.h b/core/fpdfapi/parser/cpdf_cross_ref_table.h
+index 4d89c37..7aa450c 100644
+--- a/core/fpdfapi/parser/cpdf_cross_ref_table.h
++++ b/core/fpdfapi/parser/cpdf_cross_ref_table.h
+@@ -7,8 +7,11 @@
+ 
+ #include <stdint.h>
+ 
++#include <deque>
+ #include <map>
+ #include <memory>
++#include <optional>
++#include <utility>
+ 
+ #include "core/fxcrt/fx_types.h"
+ #include "core/fxcrt/retain_ptr.h"
+@@ -67,9 +70,11 @@ class CPDF_CrossRefTable {
+ 
+   const ObjectInfo* GetObjectInfo(uint32_t obj_num) const;
+ 
+-  const std::map<uint32_t, ObjectInfo>& objects_info() const {
+-    return objects_info_;
+-  }
++  const std::map<uint32_t, ObjectInfo>& objects_info() const;
++  bool HasObjects() const;
++  uint32_t LastObjectNumber() const;
++  std::optional<std::pair<uint32_t, FX_FILESIZE>> FirstPositionedObject()
++      const;
+ 
+   void Update(std::unique_ptr<CPDF_CrossRefTable> new_cross_ref);
+ 
+@@ -77,8 +82,13 @@ class CPDF_CrossRefTable {
+   void SetObjectMapSize(uint32_t size);
+ 
+  private:
++  using Entry = std::pair<uint32_t, ObjectInfo>;
++
+   void UpdateInfo(std::map<uint32_t, ObjectInfo> new_objects_info);
+   ObjectInfo& InfoFor(uint32_t obj_num);
++  ObjectInfo* FindAppended(uint32_t obj_num) const;
++  void AppendPending() const;
++  void UseMap() const;
+   void UpdateTrailer(RetainPtr<CPDF_Dictionary> new_trailer);
+ 
+   RetainPtr<CPDF_Dictionary> trailer_;
+@@ -86,7 +96,11 @@ class CPDF_CrossRefTable {
+   // inline, it has no object number. Store the stream's object number, or 0 if
+   // there is none.
+   uint32_t trailer_object_number_ = 0;
+-  std::map<uint32_t, ObjectInfo> objects_info_;
++  mutable std::deque<Entry> appended_info_;
++  mutable std::optional<uint32_t> pending_last_;
++  const ObjectInfo pending_info_;
++  mutable bool uses_map_ = false;
++  mutable std::map<uint32_t, ObjectInfo> objects_info_;
+ };
+ 
+ #endif  // CORE_FPDFAPI_PARSER_CPDF_CROSS_REF_TABLE_H_
+diff --git a/core/fpdfapi/parser/cpdf_parser.cpp b/core/fpdfapi/parser/cpdf_parser.cpp
+index b3afc8a..8738b48 100644
+--- a/core/fpdfapi/parser/cpdf_parser.cpp
++++ b/core/fpdfapi/parser/cpdf_parser.cpp
+@@ -189,9 +189,7 @@ CPDF_Parser::CPDF_Parser() : CPDF_Parser(nullptr) {}
+ CPDF_Parser::~CPDF_Parser() = default;
+ 
+ uint32_t CPDF_Parser::GetLastObjNum() const {
+-  return cross_ref_table_->objects_info().empty()
+-             ? 0
+-             : cross_ref_table_->objects_info().rbegin()->first;
++  return cross_ref_table_->LastObjectNumber();
+ }
+ 
+ bool CPDF_Parser::IsValidObjectNumber(uint32_t objnum) const {
+@@ -386,24 +384,19 @@ void CPDF_Parser::ReleaseEncryptHandler() {
+ // with the objects. crbug/602650 showed a case where object numbers
+ // in the cross reference table are all off by one.
+ bool CPDF_Parser::VerifyCrossRefTable() {
+-  for (const auto& it : cross_ref_table_->objects_info()) {
+-    if (it.second.pos <= 0) {
+-      continue;
+-    }
+-    // Find the first non-zero position.
+-    FX_FILESIZE SavedPos = syntax_->GetPos();
+-    syntax_->SetPos(it.second.pos);
+-    CPDF_SyntaxParser::WordResult word_result = syntax_->GetNextWord();
+-    syntax_->SetPos(SavedPos);
+-    if (!word_result.is_number || word_result.word.IsEmpty() ||
+-        FXSYS_atoui(word_result.word.c_str()) != it.first) {
+-      // If the object number read doesn't match the one stored,
+-      // something is wrong with the cross reference table.
+-      return false;
+-    }
+-    break;
++  // Find the first non-zero position.
++  const auto first = cross_ref_table_->FirstPositionedObject();
++  if (!first) {
++    return true;
+   }
+-  return true;
++  FX_FILESIZE SavedPos = syntax_->GetPos();
++  syntax_->SetPos(first->second);
++  CPDF_SyntaxParser::WordResult word_result = syntax_->GetNextWord();
++  syntax_->SetPos(SavedPos);
++  // If the object number read doesn't match the one stored,
++  // something is wrong with the cross reference table.
++  return word_result.is_number && !word_result.word.IsEmpty() &&
++         FXSYS_atoui(word_result.word.c_str()) == first->first;
+ }
+ 
+ bool CPDF_Parser::LoadAllCrossRefTablesAndStreams(FX_FILESIZE xref_offset) {
+@@ -855,7 +848,7 @@ bool CPDF_Parser::RebuildCrossRef() {
+   // Resore default buffer size.
+   syntax_->SetReadBufferSize(CPDF_Stream::kFileBufSize);
+ 
+-  return GetTrailer() && !cross_ref_table_->objects_info().empty();
++  return GetTrailer() && cross_ref_table_->HasObjects();
+ }
+ 
+ bool CPDF_Parser::LoadCrossRefStream(FX_FILESIZE* pos, bool is_main_xref) {
+@@ -940,7 +933,7 @@ bool CPDF_Parser::LoadCrossRefStream(FX_FILESIZE* pos, bool is_main_xref) {
+     // case, other PDF implementations ignore the incorrect size, and PDFium
+     // also ignores incorrect size in trailers for cross reference tables.
+     const uint32_t current_size =
+-        cross_ref_table_->objects_info().empty() ? 0 : GetLastObjNum() + 1;
++        cross_ref_table_->HasObjects() ? GetLastObjNum() + 1 : 0;
+     // So allow `new_size` to be greater than `current_size`, but avoid going
+     // over `kMaxXRefSize`. This works just fine because the loop below checks
+     // against `kMaxObjectNumber`, and the two "max" constants are in sync.
