@@ -1,0 +1,105 @@
+diff --git a/core/fpdfapi/parser/cpdf_array.cpp b/core/fpdfapi/parser/cpdf_array.cpp
+index 4939e24..600dd91 100644
+--- a/core/fpdfapi/parser/cpdf_array.cpp
++++ b/core/fpdfapi/parser/cpdf_array.cpp
+@@ -49,16 +49,18 @@ RetainPtr<CPDF_Object> CPDF_Array::Clone() const {
+ RetainPtr<CPDF_Object> CPDF_Array::CloneNonCyclic(
+     bool bDirect,
+     std::set<const CPDF_Object*>* pVisited) const {
+-  pVisited->insert(this);
++  const bool inserted = pVisited->insert(this).second;
+   auto pCopy = pdfium::MakeRetain<CPDF_Array>();
+   for (const auto& pValue : objects_) {
+     if (!pdfium::Contains(*pVisited, pValue.Get())) {
+-      std::set<const CPDF_Object*> visited(*pVisited);
+-      if (auto obj = pValue->CloneNonCyclic(bDirect, &visited)) {
++      if (auto obj = pValue->CloneNonCyclic(bDirect, pVisited)) {
+         pCopy->objects_.push_back(std::move(obj));
+       }
+     }
+   }
++  if (inserted) {
++    pVisited->erase(this);
++  }
+   return pCopy;
+ }
+ 
+diff --git a/core/fpdfapi/parser/cpdf_dictionary.cpp b/core/fpdfapi/parser/cpdf_dictionary.cpp
+index de35427..962d3fc 100644
+--- a/core/fpdfapi/parser/cpdf_dictionary.cpp
++++ b/core/fpdfapi/parser/cpdf_dictionary.cpp
+@@ -54,18 +54,20 @@ RetainPtr<CPDF_Object> CPDF_Dictionary::Clone() const {
+ RetainPtr<CPDF_Object> CPDF_Dictionary::CloneNonCyclic(
+     bool bDirect,
+     std::set<const CPDF_Object*>* pVisited) const {
+-  pVisited->insert(this);
++  const bool inserted = pVisited->insert(this).second;
+   auto pCopy = pdfium::MakeRetain<CPDF_Dictionary>(pool_);
+   CPDF_DictionaryLocker locker(this);
+   for (const auto& it : locker) {
+     if (!pdfium::Contains(*pVisited, it.second.Get())) {
+-      std::set<const CPDF_Object*> visited(*pVisited);
+-      auto obj = it.second->CloneNonCyclic(bDirect, &visited);
++      auto obj = it.second->CloneNonCyclic(bDirect, pVisited);
+       if (obj) {
+         pCopy->map_.insert(std::make_pair(it.first, std::move(obj)));
+       }
+     }
+   }
++  if (inserted) {
++    pVisited->erase(this);
++  }
+   return pCopy;
+ }
+ 
+diff --git a/core/fpdfapi/parser/cpdf_reference.cpp b/core/fpdfapi/parser/cpdf_reference.cpp
+index 8dc56d5..9532a64 100644
+--- a/core/fpdfapi/parser/cpdf_reference.cpp
++++ b/core/fpdfapi/parser/cpdf_reference.cpp
+@@ -52,14 +52,19 @@ RetainPtr<CPDF_Object> CPDF_Reference::Clone() const {
+ RetainPtr<CPDF_Object> CPDF_Reference::CloneNonCyclic(
+     bool bDirect,
+     std::set<const CPDF_Object*>* pVisited) const {
+-  pVisited->insert(this);
+   if (!bDirect) {
+     return pdfium::MakeRetain<CPDF_Reference>(obj_list_, ref_obj_num_);
+   }
++  const bool inserted = pVisited->insert(this).second;
+   RetainPtr<const CPDF_Object> pDirect = GetDirect();
+-  return pDirect && !pdfium::Contains(*pVisited, pDirect.Get())
+-             ? pDirect->CloneNonCyclic(true, pVisited)
+-             : nullptr;
++  RetainPtr<CPDF_Object> pCopy =
++      pDirect && !pdfium::Contains(*pVisited, pDirect.Get())
++          ? pDirect->CloneNonCyclic(true, pVisited)
++          : nullptr;
++  if (inserted) {
++    pVisited->erase(this);
++  }
++  return pCopy;
+ }
+ 
+ const CPDF_Object* CPDF_Reference::FastGetDirect() const {
+diff --git a/core/fpdfapi/parser/cpdf_stream.cpp b/core/fpdfapi/parser/cpdf_stream.cpp
+index f19b4f4..6d425cb 100644
+--- a/core/fpdfapi/parser/cpdf_stream.cpp
++++ b/core/fpdfapi/parser/cpdf_stream.cpp
+@@ -100,7 +100,7 @@ RetainPtr<CPDF_Object> CPDF_Stream::Clone() const {
+ RetainPtr<CPDF_Object> CPDF_Stream::CloneNonCyclic(
+     bool bDirect,
+     std::set<const CPDF_Object*>* pVisited) const {
+-  pVisited->insert(this);
++  const bool inserted = pVisited->insert(this).second;
+   auto pAcc = pdfium::MakeRetain<CPDF_StreamAcc>(pdfium::WrapRetain(this));
+   pAcc->LoadAllDataRaw();
+ 
+@@ -110,6 +110,9 @@ RetainPtr<CPDF_Object> CPDF_Stream::CloneNonCyclic(
+     pNewDict = ToDictionary(static_cast<const CPDF_Object*>(dict.Get())
+                                 ->CloneNonCyclic(bDirect, pVisited));
+   }
++  if (inserted) {
++    pVisited->erase(this);
++  }
+   return pdfium::MakeRetain<CPDF_Stream>(pAcc->DetachData(),
+                                          std::move(pNewDict));
+ }
