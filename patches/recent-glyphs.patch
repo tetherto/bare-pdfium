@@ -1,0 +1,220 @@
+diff --git a/core/fxge/cfx_face.h b/core/fxge/cfx_face.h
+index 6c225d0..b5cadc2 100644
+--- a/core/fxge/cfx_face.h
++++ b/core/fxge/cfx_face.h
+@@ -160,6 +160,9 @@ class CFX_Face final : public Retainable, public Observable {
+   SkTypeface* GetOrCreateSkTypeface();
+ #endif
+ 
++  void SetOutlivesDocuments() { outlives_documents_ = true; }
++  bool OutlivesDocuments() const { return outlives_documents_; }
++
+  private:
+   CFX_Face(RetainPtr<Retainable> cache_entry,
+            RetainPtr<CFX_ReadOnlySpanStream> font_stream,
+@@ -205,6 +208,7 @@ class CFX_Face final : public Retainable, public Observable {
+ #if defined(PDF_ENABLE_FONTATIONS)
+   std::unique_ptr<SkrifaFontHolder> const skrifa_font_;
+ #endif  // defined(PDF_ENABLE_FONTATIONS)
++  bool outlives_documents_ = false;
+ };
+ 
+ #endif  // CORE_FXGE_CFX_FACE_H_
+diff --git a/core/fxge/cfx_fontmapper.cpp b/core/fxge/cfx_fontmapper.cpp
+index b0748f3..b163473 100644
+--- a/core/fxge/cfx_fontmapper.cpp
++++ b/core/fxge/cfx_fontmapper.cpp
+@@ -438,6 +438,9 @@ RetainPtr<CFX_Face> CFX_FontMapper::UseInternalSubst(
+                         pdfium::MakeRetain<CFX_ReadOnlySpanStream>(
+                             CFX_StandardFont::GetFontData(index)),
+                         0);
++      if (standard_faces_[index]) {
++        standard_faces_[index]->SetOutlivesDocuments();
++      }
+     }
+     return standard_faces_[index];
+   }
+@@ -455,6 +458,9 @@ RetainPtr<CFX_Face> CFX_FontMapper::UseInternalSubst(
+                         pdfium::MakeRetain<CFX_ReadOnlySpanStream>(
+                             CFX_StandardFont::GetGenericSerifFontData()),
+                         0);
++      if (generic_serif_face_) {
++        generic_serif_face_->SetOutlivesDocuments();
++      }
+     }
+     return generic_serif_face_;
+   }
+@@ -465,6 +471,9 @@ RetainPtr<CFX_Face> CFX_FontMapper::UseInternalSubst(
+                       pdfium::MakeRetain<CFX_ReadOnlySpanStream>(
+                           CFX_StandardFont::GetGenericSansFontData()),
+                       0);
++    if (generic_sans_face_) {
++      generic_sans_face_->SetOutlivesDocuments();
++    }
+   }
+   return generic_sans_face_;
+ }
+@@ -820,6 +829,7 @@ RetainPtr<CFX_Face> CFX_FontMapper::GetCachedTTCFace(void* font_handle,
+   if (!face) {
+     return nullptr;
+   }
++  face->SetOutlivesDocuments();
+ 
+   cache_entry->SetFace(face_index, face.Get());
+   return face;
+@@ -852,6 +862,7 @@ RetainPtr<CFX_Face> CFX_FontMapper::GetCachedFace(void* font_handle,
+   if (!face) {
+     return nullptr;
+   }
++  face->SetOutlivesDocuments();
+ 
+   cache_entry->SetFace(0, face.Get());
+   return face;
+diff --git a/core/fxge/cfx_fontmgr.cpp b/core/fxge/cfx_fontmgr.cpp
+index 27057da..e95a079 100644
+--- a/core/fxge/cfx_fontmgr.cpp
++++ b/core/fxge/cfx_fontmgr.cpp
+@@ -84,12 +84,33 @@ CFX_FontMgr::~CFX_FontMgr() = default;
+ RetainPtr<CFX_GlyphCache> CFX_FontMgr::GetGlyphCache(const CFX_Font* font) {
+   RetainPtr<CFX_Face> face = font->GetFace();
+   auto it = glyph_cache_map_.find(face.Get());
++  RetainPtr<CFX_GlyphCache> cache;
+   if (it != glyph_cache_map_.end() && it->second) {
+-    return pdfium::WrapRetain(it->second.Get());
++    cache = pdfium::WrapRetain(it->second.Get());
++  } else {
++    cache = pdfium::MakeRetain<CFX_GlyphCache>(face);
++    glyph_cache_map_[face.Get()].Reset(cache.Get());
++  }
++  if (face && face->OutlivesDocuments()) {
++    KeepRecentGlyphCache(cache);
++  }
++  return cache;
++}
++
++void CFX_FontMgr::KeepRecentGlyphCache(const RetainPtr<CFX_GlyphCache>& cache) {
++  static constexpr size_t kRecentCaches = 8;
++  static constexpr size_t kRecentCost = 4 * 1024 * 1024;
++  std::erase(recent_glyph_caches_, cache);
++  recent_glyph_caches_.push_back(cache);
++  size_t cost = 0;
++  for (const auto& recent : recent_glyph_caches_) {
++    cost += recent->cost();
++  }
++  while (recent_glyph_caches_.size() > 1 &&
++         (recent_glyph_caches_.size() > kRecentCaches || cost > kRecentCost)) {
++    cost -= recent_glyph_caches_.front()->cost();
++    recent_glyph_caches_.erase(recent_glyph_caches_.begin());
+   }
+-  auto new_cache = pdfium::MakeRetain<CFX_GlyphCache>(face);
+-  glyph_cache_map_[face.Get()].Reset(new_cache.Get());
+-  return new_cache;
+ }
+ 
+ #if defined(PDF_USE_SKIA)
+diff --git a/core/fxge/cfx_fontmgr.h b/core/fxge/cfx_fontmgr.h
+index 4918f2a..b8379b0 100644
+--- a/core/fxge/cfx_fontmgr.h
++++ b/core/fxge/cfx_fontmgr.h
+@@ -12,6 +12,7 @@
+ 
+ #include <map>
+ #include <memory>
++#include <vector>
+ 
+ #include "core/fxcrt/observed_ptr.h"
+ #include "core/fxcrt/retain_ptr.h"
+@@ -40,6 +41,7 @@ class CFX_FontMgr {
+   ~CFX_FontMgr();
+ 
+   RetainPtr<CFX_GlyphCache> GetGlyphCache(const CFX_Font* font);
++  void KeepRecentGlyphCache(const RetainPtr<CFX_GlyphCache>& cache);
+ 
+   // Always present.
+   CFX_FontMapper* GetBuiltinMapper() const { return builtin_mapper_.get(); }
+@@ -65,6 +67,7 @@ class CFX_FontMgr {
+ #endif
+   std::unique_ptr<CFX_FontMapper> builtin_mapper_;
+   std::map<CFX_Face*, ObservedPtr<CFX_GlyphCache>> glyph_cache_map_;
++  std::vector<RetainPtr<CFX_GlyphCache>> recent_glyph_caches_;
+   const bool ft_library_supports_hinting_;
+ };
+ 
+diff --git a/core/fxge/cfx_glyphcache.cpp b/core/fxge/cfx_glyphcache.cpp
+index 9ef1027..ee7b12e 100644
+--- a/core/fxge/cfx_glyphcache.cpp
++++ b/core/fxge/cfx_glyphcache.cpp
+@@ -19,6 +19,7 @@
+ #include "core/fxge/cfx_glyphbitmap.h"
+ #include "core/fxge/cfx_path.h"
+ #include "core/fxge/cfx_substfont.h"
++#include "core/fxge/dib/cfx_dibitmap.h"
+ #include "core/fxge/fx_font.h"
+ 
+ #if BUILDFLAG(IS_APPLE)
+@@ -28,6 +29,7 @@
+ namespace {
+ 
+ constexpr uint32_t kInvalidGlyphIndex = static_cast<uint32_t>(-1);
++constexpr size_t kEntryCost = 96;
+ 
+ class UniqueKeyGen {
+  public:
+@@ -136,8 +138,15 @@ const CFX_Path* CFX_GlyphCache::LoadGlyphPath(const CFX_Font* font,
+     return it->second.get();
+   }
+ 
+-  path_map_[key] = font->LoadGlyphPathImpl(glyph_index, dest_width);
+-  return path_map_[key].get();
++  std::unique_ptr<CFX_Path> path =
++      font->LoadGlyphPathImpl(glyph_index, dest_width);
++  cost_ += kEntryCost;
++  if (path) {
++    cost_ += path->GetPoints().size() * sizeof(CFX_Path::Point);
++  }
++  const CFX_Path* result = path.get();
++  path_map_[key] = std::move(path);
++  return result;
+ }
+ 
+ const CFX_GlyphBitmap* CFX_GlyphCache::LoadGlyphBitmap(
+@@ -205,6 +214,7 @@ int CFX_GlyphCache::GetGlyphWidth(const CFX_Font* font,
+     return it->second;
+   }
+ 
++  cost_ += kEntryCost;
+   width_map_[key] = font->GetGlyphWidthImpl(glyph_index, dest_width, weight);
+   return width_map_[key];
+ }
+@@ -232,6 +242,10 @@ CFX_GlyphBitmap* CFX_GlyphCache::LookUpGlyphBitmap(
+       RenderGlyph(glyph_index, is_cid_font, font->IsVertical(), matrix,
+                   dest_width, anti_alias, font->GetSubstFont());
+   CFX_GlyphBitmap* pResult = pGlyphBitmap.get();
++  cost_ += kEntryCost;
++  if (pResult && pResult->GetBitmap()) {
++    cost_ += pResult->GetBitmap()->GetEstimatedImageMemoryBurden();
++  }
+   (*pSizeCache)[glyph_index] = std::move(pGlyphBitmap);
+   return pResult;
+ }
+diff --git a/core/fxge/cfx_glyphcache.h b/core/fxge/cfx_glyphcache.h
+index 5f4d579..d29992b 100644
+--- a/core/fxge/cfx_glyphcache.h
++++ b/core/fxge/cfx_glyphcache.h
+@@ -43,6 +43,8 @@ class CFX_GlyphCache final : public Retainable, public Observable {
+                     int dest_width,
+                     int weight);
+ 
++  size_t cost() const { return cost_; }
++
+  private:
+   explicit CFX_GlyphCache(RetainPtr<CFX_Face> face);
+   ~CFX_GlyphCache() override;
+@@ -72,6 +74,7 @@ class CFX_GlyphCache final : public Retainable, public Observable {
+   std::map<ByteString, SizeToGlyphMap, std::less<>> size_map_;
+   std::map<PathMapKey, std::unique_ptr<CFX_Path>> path_map_;
+   std::map<WidthMapKey, int> width_map_;
++  size_t cost_ = 0;
+ };
+ 
+ #endif  //  CORE_FXGE_CFX_GLYPHCACHE_H_
