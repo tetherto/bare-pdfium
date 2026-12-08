@@ -9,7 +9,7 @@ index abe248e..f451fff 100644
 +    if (realize_on_reuse_) {
 +      realize_on_reuse_ = false;
 +      RetainPtr<CFX_DIBBase> realized =
-+          MakeCachedImage(cached_bitmap_, /*realize_hint=*/true);
++          MakeCachedImage(cached_bitmap_, true);
 +      if (realized) {
 +        cached_bitmap_ = std::move(realized);
 +        CalcSize();
