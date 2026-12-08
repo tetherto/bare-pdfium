@@ -1,0 +1,14 @@
+diff --git a/third_party/harfbuzz/BUILD.gn b/third_party/harfbuzz/BUILD.gn
+index a7aea21..8afd401 100644
+--- a/third_party/harfbuzz/BUILD.gn
++++ b/third_party/harfbuzz/BUILD.gn
+@@ -373,6 +373,9 @@ if (use_system_harfbuzz) {
+     assert(unused_sources != [])
+ 
+     defines = [
++      # Frees HarfBuzz's lazily made globals at exit, which LeakSanitizer
++      # otherwise reports from an addon whose globals it cannot scan.
++      "HAVE_ATEXIT",
+       "HAVE_OT",
+       "HAVE_ICU",
+       "HAVE_ICU_BUILTIN",

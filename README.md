@@ -614,7 +614,9 @@ the page's content streams might be shared, instead of on every page, which made
 `watermark` and `draw` across many pages quadratic. `tounicode-one-per-glyph` names a glyph
 that several characters share by the plain character in a new font's
 `ToUnicode`, rather than a control code or a radical, and lets text in a new
-font find any character the font's own character map draws. Then build PDFium for a target from
+font find any character the font's own character map draws. `harfbuzz-atexit`
+lets HarfBuzz, which cuts embedded fonts to their glyphs, free its lazily made
+globals at exit. Then build PDFium for a target from
 [`gn/target/`](gn/target). Revert the patches with `git apply --reverse` before the next
 `gclient sync`, which needs a clean tree:
 
