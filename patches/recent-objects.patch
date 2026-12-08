@@ -1,0 +1,146 @@
+diff --git a/core/fpdfapi/parser/cpdf_indirect_object_holder.cpp b/core/fpdfapi/parser/cpdf_indirect_object_holder.cpp
+index 6e02e25..a3d8495 100644
+--- a/core/fpdfapi/parser/cpdf_indirect_object_holder.cpp
++++ b/core/fpdfapi/parser/cpdf_indirect_object_holder.cpp
+@@ -40,13 +40,51 @@ RetainPtr<CPDF_Object> CPDF_IndirectObjectHolder::GetMutableIndirectObject(
+       const_cast<CPDF_Object*>(GetIndirectObjectInternal(objnum)));
+ }
+ 
++CPDF_Object* CPDF_IndirectObjectHolder::GetRecentObject(uint32_t objnum) const {
++  if (!recent_objs_) {
++    return nullptr;
++  }
++  const RecentObject& recent = (*recent_objs_)[objnum % kRecentObjectCount];
++  return recent.objnum == objnum ? recent.object.get() : nullptr;
++}
++
++void CPDF_IndirectObjectHolder::SetRecentObject(uint32_t objnum,
++                                                CPDF_Object* object) const {
++  if (!object || objnum == 0) {
++    return;
++  }
++  if (!recent_objs_) {
++    recent_objs_ =
++        std::make_unique<std::array<RecentObject, kRecentObjectCount>>();
++  }
++  RecentObject& recent = (*recent_objs_)[objnum % kRecentObjectCount];
++  recent.objnum = objnum;
++  recent.object = object;
++}
++
++void CPDF_IndirectObjectHolder::ClearRecentObject(uint32_t objnum) {
++  if (!recent_objs_) {
++    return;
++  }
++  RecentObject& recent = (*recent_objs_)[objnum % kRecentObjectCount];
++  if (recent.objnum == objnum) {
++    recent.objnum = 0;
++    recent.object = nullptr;
++  }
++}
++
+ const CPDF_Object* CPDF_IndirectObjectHolder::GetIndirectObjectInternal(
+     uint32_t objnum) const {
++  if (const CPDF_Object* recent = GetRecentObject(objnum)) {
++    return FilterInvalidObjNum(recent);
++  }
++
+   auto it = indirect_objs_.find(objnum);
+   if (it == indirect_objs_.end()) {
+     return nullptr;
+   }
+ 
++  SetRecentObject(objnum, it->second.Get());
+   return FilterInvalidObjNum(it->second.Get());
+ }
+ 
+@@ -61,9 +99,14 @@ CPDF_Object* CPDF_IndirectObjectHolder::GetOrParseIndirectObjectInternal(
+     return nullptr;
+   }
+ 
++  if (CPDF_Object* recent = GetRecentObject(objnum)) {
++    return const_cast<CPDF_Object*>(FilterInvalidObjNum(recent));
++  }
++
+   // Add item anyway to prevent recursively parsing of same object.
+   auto insert_result = indirect_objs_.insert(std::make_pair(objnum, nullptr));
+   if (!insert_result.second) {
++    SetRecentObject(objnum, insert_result.first->second.Get());
+     return const_cast<CPDF_Object*>(
+         FilterInvalidObjNum(insert_result.first->second.Get()));
+   }
+@@ -78,6 +121,7 @@ CPDF_Object* CPDF_IndirectObjectHolder::GetOrParseIndirectObjectInternal(
+ 
+   CPDF_Object* result = pNewObj.Get();
+   insert_result.first->second = std::move(pNewObj);
++  SetRecentObject(objnum, result);
+   return result;
+ }
+ 
+@@ -90,6 +134,7 @@ uint32_t CPDF_IndirectObjectHolder::AddIndirectObject(
+     RetainPtr<CPDF_Object> pObj) {
+   CHECK(!pObj->GetObjNum());
+   pObj->SetObjNum(++last_obj_num_);
++  ClearRecentObject(last_obj_num_);
+   indirect_objs_[last_obj_num_] = std::move(pObj);
+   return last_obj_num_;
+ }
+@@ -109,6 +154,7 @@ bool CPDF_IndirectObjectHolder::ReplaceIndirectObjectIfHigherGeneration(
+   }
+ 
+   pObj->SetObjNum(objnum);
++  ClearRecentObject(objnum);
+   obj_holder = std::move(pObj);
+   last_obj_num_ = std::max(last_obj_num_, objnum);
+   return true;
+@@ -120,5 +166,6 @@ void CPDF_IndirectObjectHolder::DeleteIndirectObject(uint32_t objnum) {
+     return;
+   }
+ 
++  ClearRecentObject(objnum);
+   indirect_objs_.erase(it);
+ }
+diff --git a/core/fpdfapi/parser/cpdf_indirect_object_holder.h b/core/fpdfapi/parser/cpdf_indirect_object_holder.h
+index beb44b4..3dba436 100644
+--- a/core/fpdfapi/parser/cpdf_indirect_object_holder.h
++++ b/core/fpdfapi/parser/cpdf_indirect_object_holder.h
+@@ -9,6 +9,7 @@
+ 
+ #include <stdint.h>
+ 
++#include <array>
+ #include <map>
+ #include <type_traits>
+ #include <utility>
+@@ -16,6 +17,7 @@
+ #include "core/fpdfapi/parser/cpdf_object.h"
+ #include "core/fxcrt/bytestring_pool.h"
+ #include "core/fxcrt/retain_ptr.h"
++#include "core/fxcrt/unowned_ptr.h"
+ #include "core/fxcrt/weak_ptr.h"
+ 
+ class CPDF_IndirectObjectHolder {
+@@ -78,11 +80,23 @@ class CPDF_IndirectObjectHolder {
+  private:
+   friend class CPDF_Reference;
+ 
++  struct RecentObject {
++    uint32_t objnum = 0;
++    UnownedPtr<CPDF_Object> object;
++  };
++
++  static constexpr size_t kRecentObjectCount = 1024;
++
+   const CPDF_Object* GetIndirectObjectInternal(uint32_t objnum) const;
+   CPDF_Object* GetOrParseIndirectObjectInternal(uint32_t objnum);
++  CPDF_Object* GetRecentObject(uint32_t objnum) const;
++  void SetRecentObject(uint32_t objnum, CPDF_Object* object) const;
++  void ClearRecentObject(uint32_t objnum);
+ 
+   uint32_t last_obj_num_ = 0;
+   std::map<uint32_t, RetainPtr<CPDF_Object>> indirect_objs_;
++  mutable std::unique_ptr<std::array<RecentObject, kRecentObjectCount>>
++      recent_objs_;
+   WeakPtr<ByteStringPool> byte_string_pool_;
+ };
+ 
