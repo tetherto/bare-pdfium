@@ -120,6 +120,7 @@ typedef struct {
   uint8_t *window;
   uint64_t window_start;
   size_t window_len;
+  size_t source_len;
   FPDF_FONT *fonts;
   size_t font_count;
   struct bare_pdfium_image_s *images;
@@ -763,6 +764,7 @@ bare_pdfium_open(js_env_t *env, js_callback_info_t *info) {
   handle->doc = doc;
   handle->buf = copy;
   handle->file = NULL;
+  handle->source_len = len;
 
   return bare_pdfium__wrap_doc(env, handle);
 }
@@ -813,6 +815,7 @@ bare_pdfium_open_file(js_env_t *env, js_callback_info_t *info) {
   handle->doc = NULL;
   handle->buf = NULL;
   handle->file = file;
+  handle->source_len = (size_t) size;
   handle->access.m_FileLen = (unsigned long) size;
   handle->access.m_GetBlock = bare_pdfium__get_block;
   handle->access.m_Param = handle;
@@ -1650,18 +1653,21 @@ bare_pdfium__rotate_pages(FPDF_DOCUMENT doc, const int *pages, size_t len, int t
   return error;
 }
 
+static const size_t BARE_PDFIUM_MAX_SAVE_HINT = 268435456;
+
 typedef struct {
   FPDF_FILEWRITE base;
   uint8_t *data;
   size_t len;
   size_t cap;
+  size_t hint;
 } bare_pdfium_writer_t;
 
 static int
 bare_pdfium__write_block(FPDF_FILEWRITE *self, const void *data, unsigned long size) {
   bare_pdfium_writer_t *writer = (bare_pdfium_writer_t *) self;
   if (writer->len + size > writer->cap) {
-    size_t cap = writer->cap ? writer->cap : 65536;
+    size_t cap = writer->cap ? writer->cap : 65536 + writer->hint;
     while (cap < writer->len + size)
       cap *= 2;
     uint8_t *grown = realloc(writer->data, cap);
@@ -1675,8 +1681,9 @@ bare_pdfium__write_block(FPDF_FILEWRITE *self, const void *data, unsigned long s
 }
 
 static const char *
-bare_pdfium__save_document(FPDF_DOCUMENT doc, bool remove_security, uint8_t **data, size_t *len) {
+bare_pdfium__save_document(FPDF_DOCUMENT doc, size_t hint, bool remove_security, uint8_t **data, size_t *len) {
   bare_pdfium_writer_t writer = {0};
+  writer.hint = hint < BARE_PDFIUM_MAX_SAVE_HINT ? hint : BARE_PDFIUM_MAX_SAVE_HINT;
   writer.base.version = 1;
   writer.base.WriteBlock = bare_pdfium__write_block;
 
@@ -2346,7 +2353,7 @@ bare_pdfium__watermark_setup(js_env_t *env, js_value_t **argv, bare_pdfium_edit_
 
 static const char *
 bare_pdfium__save_work(bare_pdfium_edit_job_t *job) {
-  return bare_pdfium__save_document(job->handle->doc, job->flag, &job->data, &job->len);
+  return bare_pdfium__save_document(job->handle->doc, job->handle->source_len, job->flag, &job->data, &job->len);
 }
 
 static void
