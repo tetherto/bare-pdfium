@@ -404,7 +404,13 @@ async function main() {
   const results = {}
   for (const op of ops) {
     if (!filter.test(op.name)) continue
-    results[op.name] = await measure(op)
+    try {
+      results[op.name] = await measure(op)
+    } catch (err) {
+      results[op.name] = { error: String(err && err.message) }
+      console.log(`${op.name.padEnd(28)} failed: ${results[op.name].error}`)
+      continue
+    }
     const { median, min } = results[op.name]
     console.log(
       `${op.name.padEnd(28)} ${median.toFixed(2).padStart(10)} ms   min ${min.toFixed(2).padStart(10)} ms`

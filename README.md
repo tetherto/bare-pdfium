@@ -670,6 +670,11 @@ of seven rounds for each. `--lib <dir>` times another build of the library
 against the same documents, `--filter <regexp>` picks operations, `--rounds <n>`
 sets the number of rounds and `--out <file>` writes the timings as JSON. The
 documents are generated on the first run and kept in `bench/fixtures/`.
+`bare bench/compare.js <dir>` prints a table from the `base-*.json` and
+`new-*.json` timings in a directory. The Benchmark workflow does both on Linux,
+macOS and Windows against a published version: start it by hand from the
+Actions tab. It reports the table in each job's summary and never fails on the
+numbers.
 
 `.github/actions/pdfium` runs these steps in CI. `test/render.js` compares renders
 against the expected PNGs from PDFium's own pixel tests, byte for byte.
