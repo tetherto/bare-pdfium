@@ -1,0 +1,69 @@
+diff --git a/core/fpdfapi/font/cpdf_cidfont.cpp b/core/fpdfapi/font/cpdf_cidfont.cpp
+index 588e1e9..3630f40 100644
+--- a/core/fpdfapi/font/cpdf_cidfont.cpp
++++ b/core/fpdfapi/font/cpdf_cidfont.cpp
+@@ -363,6 +363,20 @@ uint32_t CPDF_CIDFont::CharCodeFromUnicode(wchar_t unicode) const {
+     return charcode;
+   }
+ 
++  // An embedded font under Identity-H draws each charcode as that glyph, so its
++  // own cmap finds a code point ToUnicode names by another sharing the glyph.
++  if (font_file_ && !stream_acc_ && font_type_ != CIDFontType::kType1 &&
++      cmap_->GetCoding() == CIDCoding::kCID &&
++      cmap_->IsDirectCharcodeToCIDTableIsEmpty()) {
++    RetainPtr<CFX_Face> face = font_.GetFace();
++    if (face && face->SelectCharMap(fxge::FontEncoding::kUnicode)) {
++      int glyph = face->GetCharIndex(static_cast<uint32_t>(unicode));
++      if (glyph > 0) {
++        return static_cast<uint32_t>(glyph);
++      }
++    }
++  }
++
+   switch (cmap_->GetCoding()) {
+     case CIDCoding::kUNKNOWN:
+       return 0;
+diff --git a/fpdfsdk/fpdf_edittext.cpp b/fpdfsdk/fpdf_edittext.cpp
+index 727d302..0384175 100644
+--- a/fpdfsdk/fpdf_edittext.cpp
++++ b/fpdfsdk/fpdf_edittext.cpp
+@@ -232,6 +232,16 @@ RetainPtr<CPDF_Font> LoadSimpleFont(CPDF_Document* doc,
+   return CPDF_DocPageData::FromDocument(doc)->GetFont(std::move(font_dict));
+ }
+ 
++// A glyph many code points share, such as a space that also draws the control
++// codes or an ideograph that also draws its radical, is named by ToUnicode as
++// the plain character, so extracted text reads as what was set.
++bool IsAlias(uint32_t unicode) {
++  return unicode < 0x20 || (unicode >= 0x7F && unicode <= 0x9F) ||
++         (unicode >= 0x2E80 && unicode <= 0x2FDF) ||
++         (unicode >= 0xF900 && unicode <= 0xFAFF) ||
++         (unicode >= 0x2F800 && unicode <= 0x2FA1F);
++}
++
+ RetainPtr<CPDF_Font> LoadCompositeFont(CPDF_Document* doc,
+                                        std::unique_ptr<CFX_Font> font,
+                                        pdfium::span<const uint8_t> font_data,
+@@ -259,14 +269,20 @@ RetainPtr<CPDF_Font> LoadCompositeFont(CPDF_Document* doc,
+   cid_font_dict->SetNewFor<CPDF_Reference>("FontDescriptor", doc,
+                                            font_descriptor_dict->GetObjNum());
+ 
+-  std::multimap<uint32_t, uint32_t> to_unicode;
++  std::map<uint32_t, uint32_t> unicode_for_glyph;
+   std::map<uint32_t, uint32_t> widths;
+   for (const auto& item : char_codes_and_indices) {
+     if (!pdfium::Contains(widths, item.glyph_index)) {
+       widths[item.glyph_index] = font->GetGlyphWidth(item.glyph_index);
+     }
+-    to_unicode.emplace(item.glyph_index, item.char_code);
++    auto [it, inserted] =
++        unicode_for_glyph.emplace(item.glyph_index, item.char_code);
++    if (!inserted && IsAlias(it->second) && !IsAlias(item.char_code)) {
++      it->second = item.char_code;
++    }
+   }
++  std::multimap<uint32_t, uint32_t> to_unicode(unicode_for_glyph.begin(),
++                                               unicode_for_glyph.end());
+   cid_font_dict->SetNewFor<CPDF_Reference>(
+       "W", doc, doc->AddIndirectObject(CreateWidthsArray(widths)));
+ 

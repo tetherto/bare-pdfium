@@ -33,11 +33,20 @@ if(NOT TARGET pdfium)
     )
   endif()
 
-  # PDFium's public headers are included by name rather than by their path in the tree.
+  # PDFium's public headers are included by name rather than by their path in the tree, and ICU's
+  # for the cleanup the addon runs at exit.
   target_include_directories(
     pdfium
     INTERFACE
       "${GN_DIR}/public"
+      "${GN_DIR}/third_party/icu/source/common"
+  )
+
+  # ICU is linked statically into PDFium.
+  target_compile_definitions(
+    pdfium
+    INTERFACE
+      U_STATIC_IMPLEMENTATION
   )
 endif()
 

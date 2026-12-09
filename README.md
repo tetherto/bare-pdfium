@@ -336,15 +336,15 @@ doc.save({
   or reached twice through the page tree, is rotated or stamped once.
 - `watermark(text, opts)`:
 
-  | option     | default           | effect                                                         |
-  | ---------- | ----------------- | -------------------------------------------------------------- |
-  | `pages`    | every page        | which pages to stamp                                           |
-  | `size`     | fit to the page   | font size in points; by default the text fills 80% of the page |
-  | `angle`    | `45`              | degrees counterclockwise, as the page is displayed             |
-  | `color`    | `[128, 128, 128]` | `[r, g, b]`, each 0-255                                        |
-  | `opacity`  | `0.3`             | 0 to 1                                                         |
-  | `position` | `'over'`          | `'over'` the content, or `'under'` it                          |
-  | `font`     | Helvetica Bold    | TrueType font bytes, needed for text outside Latin-1           |
+  | option     | default           | effect                                                          |
+  | ---------- | ----------------- | --------------------------------------------------------------- |
+  | `pages`    | every page        | which pages to stamp                                            |
+  | `size`     | fit to the page   | font size in points; by default the text fills 80% of the page  |
+  | `angle`    | `45`              | degrees counterclockwise, as the page is displayed              |
+  | `color`    | `[128, 128, 128]` | `[r, g, b]`, each 0-255                                         |
+  | `opacity`  | `0.3`             | 0 to 1                                                          |
+  | `position` | `'over'`          | `'over'` the content, or `'under'` it                           |
+  | `font`     | Helvetica Bold    | font bytes or `{ data, face }`, needed for text outside Latin-1 |
 
   `'under'` is hidden by any page that paints an opaque background, such as a
   scan, so the default is `'over'` with some transparency. The page's content
@@ -488,17 +488,18 @@ const same = pdfium.compose([
   embedded copy. `compose` does this for repeated blocks with the same `data`;
   `draw` does it within a document when you pass the same `Buffer` again.
 
-| option        | default       | effect                                                                                            |
-| ------------- | ------------- | ------------------------------------------------------------------------------------------------- |
-| `pageSize`    | `'A4'`        | `'A4'`, `'A5'`, `'Letter'`, `'Legal'`, or `[width, height]` in points                             |
-| `landscape`   | `false`       | turn the page size sideways                                                                       |
-| `margin`      | `56.69`       | points on every side (20 mm)                                                                      |
-| `font`        | `'Helvetica'` | `'Helvetica'`, `'Times'`, `'Courier'`, TrueType bytes, or `{ regular, bold, italic, boldItalic }` |
-| `monoFont`    | `'Courier'`   | the same, for code                                                                                |
-| `fontSize`    | `11`          | body size in points; headings scale from it                                                       |
-| `lineHeight`  | `1.4`         | line spacing as a multiple of the font size                                                       |
-| `pageNumbers` | `false`       | print `n / m` at the foot of each page                                                            |
-| `encrypt`     | none          | `{ password, ownerPassword, permissions }`, as for `save`                                         |
+| option          | default       | effect                                                                                            |
+| --------------- | ------------- | ------------------------------------------------------------------------------------------------- |
+| `pageSize`      | `'A4'`        | `'A4'`, `'A5'`, `'Letter'`, `'Legal'`, or `[width, height]` in points                             |
+| `landscape`     | `false`       | turn the page size sideways                                                                       |
+| `margin`        | `56.69`       | points on every side (20 mm)                                                                      |
+| `font`          | `'Helvetica'` | `'Helvetica'`, `'Times'`, `'Courier'`, TrueType bytes, or `{ regular, bold, italic, boldItalic }` |
+| `monoFont`      | `'Courier'`   | the same, for code                                                                                |
+| `fallbackFonts` | none          | fonts tried in order for each character `font` cannot draw                                        |
+| `fontSize`      | `11`          | body size in points; headings scale from it                                                       |
+| `lineHeight`    | `1.4`         | line spacing as a multiple of the font size                                                       |
+| `pageNumbers`   | `false`       | print `n / m` at the foot of each page                                                            |
+| `encrypt`       | none          | `{ password, ownerPassword, permissions }`, as for `save`                                         |
 
 The built-in fonts draw Western European text: Latin-1 and the rest of Windows
 code page 1252, such as curly quotes, dashes and `€`. For the rest, emoji and
@@ -510,11 +511,35 @@ Latin-1 lose their accent (`ő` is `o`, `ł` is `l`), and other symbols are left
 out. Letters and digits they cannot draw, such as Chinese or Cyrillic, throw and
 name the characters, since dropping them would lose the text; pass TrueType
 fonts for them. The watermark follows the same rules. Each style falls back to
-`regular` when its own font is not given. PDFium embeds the whole font file,
-since it cannot subset one, so a large font such as a pan-Unicode one makes a
-large PDF; prefer a font that covers only the scripts you need. Glyphs are
-placed one after another without shaping, so scripts that need shaping, such
-as Arabic, or Devanagari conjuncts, do not come out right.
+`regular` when its own font is not given.
+
+`fallbackFonts` keeps the body in `font` and sends each word it cannot draw to
+the first fallback whose character map has all of it, or else each character to
+the first that has it, so Latin text stays in Helvetica while Chinese or
+Cyrillic comes from, say, a system font. A fallback is read and embedded only
+once a character needs it. A fallback PDFium cannot load, such as a variable
+CFF2 font, or whose licence forbids embedding (OS/2 `fsType` 2) is skipped, and
+no fallback takes a script that needs shaping, such as Arabic or Thai. Only when
+no fallback has a character do the rules above apply to it. Every style and the code font share
+the fallbacks. A line may break between two Chinese, Japanese or Korean
+characters, as that text has no spaces, but not before closing punctuation such
+as `。` or after opening punctuation such as `「`.
+
+A font can be TrueType or OpenType bytes, or `{ data, face }` for one face of a
+`.ttc` or `.otc` collection (face 0 by default), which is embedded on its own.
+An embedded font keeps only the glyphs the document draws, so a pan-Unicode or
+CJK font adds kilobytes, not megabytes. Fonts already in a PDF you open are left
+as they are, and a document that imported pages keeps every font whole, since an
+imported page may draw from a loaded font in a way the cut cannot see. A style
+is loaded only when text uses it, apart from the body font, whose metrics set
+every line, and a font loaded twice is embedded once. A font whose licence lets
+it be embedded only whole (OS/2 `fsType` bit 8) keeps every font of its document
+whole.
+`pdfium.fontFaces(bytes)` lists each face's `{ family, style, name }`, to pick
+one of a collection by language or weight. Where a font draws several characters with one glyph, such as an
+ideograph and its Kangxi radical, the text reads back as the plain character.
+Glyphs are placed one after another without shaping, so scripts that need
+shaping, such as Arabic, or Devanagari conjuncts, do not come out right.
 
 `composeAsync` saves on the worker thread; the layout itself runs on the calling
 thread.
@@ -586,7 +611,12 @@ nesting limit. `page-object-number` adds `FPDFPage_GetObjectNumber`, which
 lets edits find a page listed twice in the page tree. `lazy-shared-object-scan`
 makes regenerating a page's content walk the document's object tree only when
 the page's content streams might be shared, instead of on every page, which made
-`watermark` and `draw` across many pages quadratic. Then build PDFium for a target from
+`watermark` and `draw` across many pages quadratic. `tounicode-one-per-glyph` names a glyph
+that several characters share by the plain character in a new font's
+`ToUnicode`, rather than a control code or a radical, and lets text in a new
+font find any character the font's own character map draws. `harfbuzz-atexit`
+lets HarfBuzz, which cuts embedded fonts to their glyphs, free its lazily made
+globals at exit. Then build PDFium for a target from
 [`gn/target/`](gn/target). Revert the patches with `git apply --reverse` before the next
 `gclient sync`, which needs a clean tree:
 
