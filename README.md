@@ -496,6 +496,7 @@ const same = pdfium.compose([
 | `font`          | `'Helvetica'` | `'Helvetica'`, `'Times'`, `'Courier'`, TrueType bytes, or `{ regular, bold, italic, boldItalic }` |
 | `monoFont`      | `'Courier'`   | the same, for code                                                                                |
 | `fallbackFonts` | none          | fonts tried in order for each character `font` cannot draw                                        |
+| `emojiFonts`    | none          | colour emoji fonts tried in order for each emoji                                                  |
 | `fontSize`      | `11`          | body size in points; headings scale from it                                                       |
 | `lineHeight`    | `1.4`         | line spacing as a multiple of the font size                                                       |
 | `pageNumbers`   | `false`       | print `n / m` at the foot of each page                                                            |
@@ -504,7 +505,7 @@ const same = pdfium.compose([
 The built-in fonts draw Western European text: Latin-1 and the rest of Windows
 code page 1252, such as curly quotes, dashes and `€`. For the rest, emoji and
 the invisible characters around them (variation selectors, joiners, skin tones,
-flags) are left out with any font, since PDFium cannot draw color glyphs. With
+flags) are left out with any font unless `emojiFonts` has them. With
 the built-in fonts, common symbols become their nearest plain form (`→` is
 `->`, `≥` is `>=`, `✓` is `v`, other bullets are `•`), accented letters outside
 Latin-1 lose their accent (`ő` is `o`, `ł` is `l`), and other symbols are left
@@ -541,6 +542,33 @@ ideograph and its Kangxi radical, the text reads back as the plain character.
 Glyphs are placed one after another without shaping, so scripts that need
 shaping, such as Arabic, or Devanagari conjuncts, do not come out right.
 
+`emojiFonts` draws emoji from the fonts a system keeps for them, such as Apple
+Color Emoji or Noto Color Emoji, passed as bytes or `{ data, face }` and read in
+place, so a large collection is not copied. An emoji keeps its colour, takes the
+size of the text around it, and is still text to a reader: it can be selected,
+searched and copied out, sequence and all. Each emoji is shaped as a whole, so a
+family, a flag, a keycap or a skin tone that the font draws as one glyph comes
+out as one, and one it does not is drawn as its parts. Three kinds of glyph are
+drawn: a PNG bitmap (`sbix`, as in Apple Color Emoji, and `CBDT`, as in Noto
+Color Emoji), stored once however often it is used at about 10 kB an emoji;
+layers of flat colour (`COLR` version 0, as in Twemoji and Windows 10's Segoe UI
+Emoji), kept as vectors; and a plain outline, as in the monochrome Noto Emoji,
+filled with the colour of the text. Gradient glyphs (`COLR` version 1, the only
+kind in the `NotoColorEmoji.ttf` of Android 13 and later, and in Fedora's) and
+SVG glyphs are not drawn, so pass a font of another kind first or as well:
+Android ships `NotoColorEmojiLegacy.ttf` and `NotoColorEmojiFlags.ttf` as
+bitmaps. The fonts
+are tried in order, and the first that draws all of an emoji draws it; an emoji
+none of them has is left out as before. A character that Unicode shows as text
+unless asked, such as `©` or `✔`, stays with `font` or a fallback that draws it
+and goes to the emoji fonts only when none does, or when the emoji selector
+follows it. A line may break before or after an emoji but not inside one. A font
+whose licence forbids embedding or subsetting (OS/2 `fsType` 2 or bit 8) is
+skipped, and one that allows only its bitmaps (bit 9) gives no outlines. Only
+the outlines of TrueType (`glyf`) fonts are read. The watermark still leaves
+emoji out. An emoji font is large, 190 MB for Apple's, so read one only for text
+that has emoji.
+
 `composeAsync` saves on the worker thread; the layout itself runs on the calling
 thread.
 
@@ -550,6 +578,7 @@ The pieces `compose` is built from are there to draw on any page:
 const doc = pdfium.create()
 doc.addPage({ width: 595.28, height: 841.89 }) // => the new page's index; `at` inserts
 const font = doc.loadFont('Helvetica-Bold') // a built-in font name, or TrueType bytes
+doc.loadEmojiFont(emojiBytes) // text drawn from here on draws its emoji with this font
 
 doc.measureText('Total', font, 12) // => width in points
 doc.fontMetrics(font, 12) // => { ascent, descent }
@@ -567,8 +596,11 @@ Coordinates are PDF points from the bottom-left corner of the page, and `y` for
 text is its baseline. A rectangle takes `fill`, `stroke` and `lineWidth`, and
 text and fills take `opacity`. A link is an invisible area that opens its `uri`;
 characters outside ASCII are percent-encoded, as a PDF link holds ASCII only. The built-in fonts are Helvetica, Times and
-Courier in regular, bold, italic (oblique) and bold italic. `drawAsync` runs
-the drawing on the worker thread.
+Courier in regular, bold, italic (oblique) and bold italic. `loadEmojiFont`
+takes what `emojiFonts` does, and each call adds a font to try after the ones
+before it; `measureText` counts the emoji they draw. An emoji takes the
+`opacity` of its text, and its `color` only where the glyph has none of its
+own. `drawAsync` runs the drawing on the worker thread.
 
 ### Types
 
@@ -615,8 +647,8 @@ the page's content streams might be shared, instead of on every page, which made
 that several characters share by the plain character in a new font's
 `ToUnicode`, rather than a control code or a radical, and lets text in a new
 font find any character the font's own character map draws. `harfbuzz-atexit`
-lets HarfBuzz, which cuts embedded fonts to their glyphs, free its lazily made
-globals at exit. Then build PDFium for a target from
+lets HarfBuzz, which cuts embedded fonts to their glyphs and shapes emoji, free
+its lazily made globals at exit. Then build PDFium for a target from
 [`gn/target/`](gn/target). Revert the patches with `git apply --reverse` before the next
 `gclient sync`, which needs a clean tree:
 

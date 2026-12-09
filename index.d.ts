@@ -151,6 +151,8 @@ export interface ComposeOptions {
   monoFont?: FontSource
   /** fonts tried in order for each character `font` cannot draw; one is embedded only when a character needs it */
   fallbackFonts?: FontFile[] | null
+  /** colour emoji fonts tried in order for each emoji; without one that has it, an emoji is left out */
+  emojiFonts?: FontFile[] | null
   fontSize?: number
   lineHeight?: number
   pageNumbers?: boolean
@@ -303,6 +305,8 @@ export class Doc {
   charBoxesAsync(page: number): Promise<Float32Array>
   addPage(opts?: AddPageOptions): number
   loadFont(font: string | FontFile): number
+  /** text drawn from here on draws its emoji with this font, after any loaded before it */
+  loadEmojiFont(font: FontFile): void
   measureText(text: string, font: number, size: number): number
   fontMetrics(font: number, size: number): { ascent: number; descent: number }
   draw(page: number, items: DrawItem[]): void
