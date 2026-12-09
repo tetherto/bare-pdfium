@@ -68,7 +68,7 @@ jobs:
           version=$(node -p "require(process.argv[1]).version" "$base/package.json")
           bare bench/compare.js "$out" --label "$TARGET against bare-pdfium $version" >> "$GITHUB_STEP_SUMMARY"
         env:
-          RUNS: ${{ inputs.runs || '1' }}
+          RUNS: ${{ inputs.runs || '3' }}
           ROUNDS: ${{ inputs.rounds || '7' }}
           FILTER: ${{ inputs.filter || '.' }}
           TARGET: ${{ matrix.platform }}-${{ matrix.arch }}
