@@ -3,6 +3,7 @@ const fs = require('bare-fs')
 const path = require('bare-path')
 const png = require('bare-png')
 const pdfium = require('..')
+const binding = require('../binding')
 
 const JPEG = fs.readFileSync(path.join(__dirname, 'fixtures', 'compose', 'photo.jpg'))
 
@@ -166,6 +167,127 @@ test('draw reuses an image passed as the same buffer', (t) => {
   const once = single.save()
   single.close()
   t.ok(twice.byteLength < once.byteLength * 1.2, `${twice.byteLength} bytes vs ${once.byteLength}`)
+})
+
+const CRC_TABLE = new Uint32Array(256)
+for (let n = 0; n < 256; n++) {
+  let c = n
+  for (let k = 0; k < 8; k++) c = c & 1 ? 0xedb88320 ^ (c >>> 1) : c >>> 1
+  CRC_TABLE[n] = c >>> 0
+}
+
+function pngChunk(type, data) {
+  const body = Buffer.concat([Buffer.from(type, 'latin1'), data])
+  let crc = 0xffffffff
+  for (const byte of body) crc = CRC_TABLE[(crc ^ byte) & 0xff] ^ (crc >>> 8)
+  const head = Buffer.alloc(4)
+  head.writeUInt32BE(data.length)
+  const tail = Buffer.alloc(4)
+  tail.writeUInt32BE((crc ^ 0xffffffff) >>> 0)
+  return Buffer.concat([head, body, tail])
+}
+
+function paeth(left, up, corner) {
+  const estimate = left + up - corner
+  const fromLeft = Math.abs(estimate - left)
+  const fromUp = Math.abs(estimate - up)
+  const fromCorner = Math.abs(estimate - corner)
+  if (fromLeft <= fromUp && fromLeft <= fromCorner) return left
+  return fromUp <= fromCorner ? up : corner
+}
+
+function filteredPng(width, height, channels) {
+  const row = width * channels
+  const pixels = Buffer.alloc(row * height)
+  let x = 88172645
+  for (let i = 0; i < pixels.length; i++) {
+    x ^= x << 13
+    x ^= x >>> 17
+    x ^= x << 5
+    pixels[i] = i % 7 === 0 ? x & 255 : (i * 3) & 255
+  }
+
+  const scan = Buffer.alloc((row + 1) * height)
+  for (let y = 0; y < height; y++) {
+    const filter = y % 5
+    scan[y * (row + 1)] = filter
+    for (let i = 0; i < row; i++) {
+      const left = i >= channels ? pixels[y * row + i - channels] : 0
+      const up = y > 0 ? pixels[(y - 1) * row + i] : 0
+      const corner = y > 0 && i >= channels ? pixels[(y - 1) * row + i - channels] : 0
+      const predicted = [0, left, up, (left + up) >> 1, paeth(left, up, corner)][filter]
+      scan[y * (row + 1) + 1 + i] = (pixels[y * row + i] - predicted) & 255
+    }
+  }
+
+  let a = 1
+  let b = 0
+  for (const byte of scan) {
+    a = (a + byte) % 65521
+    b = (b + a) % 65521
+  }
+  const stored = Buffer.alloc(5)
+  stored[0] = 1
+  stored.writeUInt16LE(scan.length, 1)
+  stored.writeUInt16LE(~scan.length & 0xffff, 3)
+  const check = Buffer.alloc(4)
+  check.writeUInt32BE(((b << 16) | a) >>> 0)
+  const stream = Buffer.concat([Buffer.from([0x78, 0x01]), stored, scan, check])
+
+  const header = Buffer.alloc(13)
+  header.writeUInt32BE(width, 0)
+  header.writeUInt32BE(height, 4)
+  header[8] = 8
+  header[9] = channels === 3 ? 2 : 6
+  const half = stream.length >> 1
+  const file = Buffer.concat([
+    Buffer.from([0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0x0a]),
+    pngChunk('IHDR', header),
+    pngChunk('IDAT', stream.subarray(0, half)),
+    pngChunk('IDAT', stream.subarray(half)),
+    pngChunk('IEND', Buffer.alloc(0))
+  ])
+
+  const rgba = Buffer.alloc(width * height * 4, 255)
+  for (let i = 0; i < width * height; i++) {
+    pixels.copy(rgba, i * 4, i * channels, i * channels + channels)
+  }
+  return { file, rgba }
+}
+
+test('the addon decodes RGB and RGBA PNGs to the pixels bare-png gives', (t) => {
+  for (const channels of [3, 4]) {
+    const { file, rgba } = filteredPng(37, 23, channels)
+    const [pixels] = binding.decodePngs([file])
+    t.ok(pixels, `${channels} channels decode in the addon`)
+    if (!pixels) continue
+    const reference = png.decode(file)
+    const expected = Buffer.from(
+      reference.data.buffer,
+      reference.data.byteOffset,
+      reference.data.byteLength
+    )
+    t.is(pixels[0], reference.width)
+    t.is(pixels[1], reference.height)
+    t.ok(Buffer.from(pixels[2]).equals(expected), `${channels} channels match bare-png`)
+    t.ok(Buffer.from(pixels[2]).equals(rgba), `${channels} channels match the source pixels`)
+  }
+})
+
+test('the addon leaves a PNG it does not handle to bare-png', (t) => {
+  const { file } = filteredPng(8, 8, 3)
+  const header = Buffer.from(file.subarray(16, 29))
+  header[12] = 1
+  const interlaced = Buffer.concat([
+    file.subarray(0, 8),
+    pngChunk('IHDR', header),
+    file.subarray(33)
+  ])
+  t.alike(binding.decodePngs([interlaced, file.subarray(0, 40), Buffer.from('not a png')]), [
+    null,
+    null,
+    null
+  ])
 })
 
 test('draw decodes several PNG images in one call as it does one at a time', (t) => {
