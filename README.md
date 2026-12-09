@@ -679,10 +679,12 @@ changes. Some trade something for the time they save:
 
 - `deflate-level` compresses the streams PDFium writes at zlib level 3 instead
   of 6. Content streams come out about 5% larger.
-- `recent-fonts` and `recent-glyphs` keep, after the documents using them
-  close, the system font files PDFium loaded last, up to 4 MB, and the glyphs
-  it rasterised from system and built-in fonts, up to 4 MB, so the next
-  document neither reads the files nor draws the glyphs again.
+- `recent-fonts` and `recent-glyphs` keep some font data after the documents
+  using it close, so the next document neither reads the files nor draws the
+  glyphs again: the system font files PDFium loaded last, up to 4 MB, and the
+  glyphs it rasterised from system and built-in fonts together with the font
+  files those glyphs come from, up to 8 MB. A font file larger than its limit
+  is never kept.
 - `stream-data-on-demand` and `stream-in-place` read a stream's bytes from the
   document's source when they are used, in place when the document was opened
   from memory, instead of copying every stream at parse time. A stream
