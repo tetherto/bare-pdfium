@@ -278,6 +278,23 @@ test('a font whose licence forbids subsetting keeps its document whole', (t) => 
   t.ok(subsetTagged(pdfium.compose('这是', { font: withFsType(NOTO, 0x0008) })))
 })
 
+test('a cut font draws the same pixels as the whole one', (t) => {
+  const pixels = (pdf) => Buffer.from(pdfium.render(pdf, 0).data)
+  const text = '这是第一二句行。'
+  const blank = pixels(pdfium.compose(' '))
+  for (const key of ['font', 'fallbackFonts']) {
+    const as = (fsType) => {
+      const font = withFsType(NOTO, fsType)
+      return { [key]: key === 'font' ? font : [font] }
+    }
+    const cut = pdfium.compose(text, as(0x0008))
+    t.ok(subsetTagged(cut), `${key} is cut`)
+    const drawn = pixels(cut)
+    t.ok(drawn.equals(pixels(pdfium.compose(text, as(0x0108)))), `${key} draws the same`)
+    t.absent(drawn.equals(blank), `${key} draws something`)
+  }
+})
+
 test('a face past the faces of a single font is refused', (t) => {
   t.exception.all(
     () => pdfium.compose('这是', { font: { data: NOTO, face: 1 } }),
