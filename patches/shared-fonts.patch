@@ -1,0 +1,205 @@
+diff --git a/core/fpdfapi/page/cpdf_docpagedata.cpp b/core/fpdfapi/page/cpdf_docpagedata.cpp
+index 5966d14..aef7e02 100644
+--- a/core/fpdfapi/page/cpdf_docpagedata.cpp
++++ b/core/fpdfapi/page/cpdf_docpagedata.cpp
+@@ -178,6 +178,90 @@ CPDF_DocPageData* CPDF_DocPageData::FromDocument(const CPDF_Document* doc) {
+ 
+ CPDF_DocPageData::CPDF_DocPageData() = default;
+ 
++namespace {
++
++constexpr size_t kMaxEqualFontKeySize = 8192;
++constexpr int kMaxEqualFontKeyDepth = 6;
++
++void AppendEqualFontKeyBytes(ByteStringView bytes, ByteString* key) {
++  *key += ByteString::FormatInteger(static_cast<int>(bytes.GetLength()));
++  *key += ':';
++  *key += bytes;
++}
++
++bool AppendEqualFontKey(const CPDF_Object* object, int depth, ByteString* key) {
++  if (!object || depth > kMaxEqualFontKeyDepth ||
++      key->GetLength() > kMaxEqualFontKeySize) {
++    return false;
++  }
++  switch (object->GetType()) {
++    case CPDF_Object::kBoolean:
++      *key += 'b';
++      AppendEqualFontKeyBytes(object->GetString().AsStringView(), key);
++      return true;
++    case CPDF_Object::kNumber:
++      *key += 'n';
++      AppendEqualFontKeyBytes(object->GetString().AsStringView(), key);
++      return true;
++    case CPDF_Object::kString:
++      *key += 's';
++      AppendEqualFontKeyBytes(object->GetString().AsStringView(), key);
++      return true;
++    case CPDF_Object::kName:
++      *key += '/';
++      AppendEqualFontKeyBytes(object->GetString().AsStringView(), key);
++      return true;
++    case CPDF_Object::kNullobj:
++      *key += 'z';
++      return true;
++    case CPDF_Object::kReference:
++      *key += 'r';
++      *key += ByteString::FormatInteger(
++          static_cast<int>(object->AsReference()->GetRefObjNum()));
++      *key += ';';
++      return true;
++    case CPDF_Object::kArray: {
++      *key += '[';
++      CPDF_ArrayLocker locker(object->AsArray());
++      for (const auto& item : locker) {
++        if (!AppendEqualFontKey(item.Get(), depth + 1, key)) {
++          return false;
++        }
++      }
++      *key += ']';
++      return true;
++    }
++    case CPDF_Object::kDictionary: {
++      *key += '<';
++      CPDF_DictionaryLocker locker(object->AsDictionary());
++      for (const auto& item : locker) {
++        AppendEqualFontKeyBytes(item.first.AsStringView(), key);
++        if (!AppendEqualFontKey(item.second.Get(), depth + 1, key)) {
++          return false;
++        }
++      }
++      *key += '>';
++      return true;
++    }
++    default:
++      return false;
++  }
++}
++
++ByteString EqualFontKey(const CPDF_Dictionary* font_dict) {
++  if (font_dict->GetNameFor("Subtype") == "Type3") {
++    return ByteString();
++  }
++  ByteString key;
++  if (!AppendEqualFontKey(font_dict, 0, &key) ||
++      key.GetLength() > kMaxEqualFontKeySize) {
++    return ByteString();
++  }
++  return key;
++}
++
++}
++
+ CPDF_DocPageData::~CPDF_DocPageData() {
+   for (auto& it : image_map_) {
+     it.second->WillBeDestroyed();
+@@ -220,15 +304,49 @@ RetainPtr<CPDF_Font> CPDF_DocPageData::GetFont(
+     return pdfium::WrapRetain(it->second.Get());
+   }
+ 
++  const ByteString equal_key = EqualFontKey(font_dict.Get());
++  if (!equal_key.IsEmpty()) {
++    auto equal_it = equal_font_map_.find(equal_key);
++    if (equal_it != equal_font_map_.end()) {
++      RetainPtr<CPDF_Font> equal_font = equal_it->second;
++      font_map_[std::move(font_dict)] = equal_font;
++      return equal_font;
++    }
++  }
++
+   RetainPtr<CPDF_Font> font = CPDF_Font::Create(GetDocument(), font_dict, this);
+   if (!font) {
+     return nullptr;
+   }
+ 
++  if (!equal_key.IsEmpty()) {
++    equal_font_map_[equal_key] = font;
++  }
+   font_map_[std::move(font_dict)].Reset(font.Get());
+   return font;
+ }
+ 
++RetainPtr<CPDF_Dictionary> CPDF_DocPageData::GetIndirectFontDict(
++    const CPDF_Dictionary* inline_font_dict) const {
++  auto it = indirect_font_dict_map_.find(pdfium::WrapRetain(inline_font_dict));
++  if (it == indirect_font_dict_map_.end()) {
++    return nullptr;
++  }
++  const uint32_t object_number = it->second->GetObjNum();
++  if (!object_number ||
++      GetDocument()->GetIndirectObject(object_number) != it->second) {
++    return nullptr;
++  }
++  return it->second;
++}
++
++void CPDF_DocPageData::SetIndirectFontDict(
++    RetainPtr<const CPDF_Dictionary> inline_font_dict,
++    RetainPtr<CPDF_Dictionary> indirect_font_dict) {
++  indirect_font_dict_map_[std::move(inline_font_dict)] =
++      std::move(indirect_font_dict);
++}
++
+ RetainPtr<CPDF_Font> CPDF_DocPageData::GetStandardFont(
+     const ByteString& fontName,
+     const CPDF_FontEncoding* pEncoding) {
+diff --git a/core/fpdfapi/page/cpdf_docpagedata.h b/core/fpdfapi/page/cpdf_docpagedata.h
+index a46ff6e..6661f79 100644
+--- a/core/fpdfapi/page/cpdf_docpagedata.h
++++ b/core/fpdfapi/page/cpdf_docpagedata.h
+@@ -57,6 +57,10 @@ class CPDF_DocPageData final : public CPDF_Document::PageDataIface,
+   RetainPtr<CPDF_Font> AddFont(std::unique_ptr<CFX_Font> font,
+                                FX_Charset charset);
+   RetainPtr<CPDF_Font> GetFont(RetainPtr<CPDF_Dictionary> font_dict);
++  RetainPtr<CPDF_Dictionary> GetIndirectFontDict(
++      const CPDF_Dictionary* inline_font_dict) const;
++  void SetIndirectFontDict(RetainPtr<const CPDF_Dictionary> inline_font_dict,
++                           RetainPtr<CPDF_Dictionary> indirect_font_dict);
+   RetainPtr<CPDF_Font> AddStandardFont(const ByteString& fontName,
+                                        const CPDF_FontEncoding* pEncoding);
+   RetainPtr<CPDF_Font> GetStandardFont(const ByteString& fontName,
+@@ -131,6 +135,9 @@ class CPDF_DocPageData final : public CPDF_Document::PageDataIface,
+   std::map<RetainPtr<const CPDF_Object>, RetainPtr<CPDF_Pattern>> pattern_map_;
+   std::map<uint32_t, RetainPtr<CPDF_Image>> image_map_;
+   std::map<RetainPtr<const CPDF_Dictionary>, RetainPtr<CPDF_Font>> font_map_;
++  std::map<ByteString, RetainPtr<CPDF_Font>> equal_font_map_;
++  std::map<RetainPtr<const CPDF_Dictionary>, RetainPtr<CPDF_Dictionary>>
++      indirect_font_dict_map_;
+ };
+ 
+ #endif  // CORE_FPDFAPI_PAGE_CPDF_DOCPAGEDATA_H_
+diff --git a/core/fpdfapi/edit/cpdf_pagecontentgenerator.cpp b/core/fpdfapi/edit/cpdf_pagecontentgenerator.cpp
+index 6fda89b..97efdfd 100644
+--- a/core/fpdfapi/edit/cpdf_pagecontentgenerator.cpp
++++ b/core/fpdfapi/edit/cpdf_pagecontentgenerator.cpp
+@@ -978,15 +982,22 @@ void CPDF_PageContentGenerator::ProcessText(fxcrt::ostringstream* buf,
+     RetainPtr<const CPDF_Object> pIndirectFont = font->GetFontDict();
+     if (pIndirectFont->IsInline()) {
+       // In this case we assume it must be a standard font
+-      auto font_dict = document_->New<CPDF_Dictionary>();
+-      font_dict->SetNewFor<CPDF_Name>("Type", "Font");
+-      font_dict->SetNewFor<CPDF_Name>("Subtype", data.type);
+-      font_dict->SetNewFor<CPDF_Name>("BaseFont", data.baseFont);
+-      if (pEncoding) {
+-        font_dict->SetFor("Encoding",
+-                          pEncoding->Realize(document_->GetByteStringPool()));
++      auto* page_data = CPDF_DocPageData::FromDocument(document_);
++      RetainPtr<const CPDF_Dictionary> inline_font_dict = font->GetFontDict();
++      RetainPtr<CPDF_Dictionary> font_dict =
++          page_data->GetIndirectFontDict(inline_font_dict.Get());
++      if (!font_dict) {
++        font_dict = document_->New<CPDF_Dictionary>();
++        font_dict->SetNewFor<CPDF_Name>("Type", "Font");
++        font_dict->SetNewFor<CPDF_Name>("Subtype", data.type);
++        font_dict->SetNewFor<CPDF_Name>("BaseFont", data.baseFont);
++        if (pEncoding) {
++          font_dict->SetFor("Encoding",
++                            pEncoding->Realize(document_->GetByteStringPool()));
++        }
++        document_->AddIndirectObject(font_dict);
++        page_data->SetIndirectFontDict(std::move(inline_font_dict), font_dict);
+       }
+-      document_->AddIndirectObject(font_dict);
+       pIndirectFont = std::move(font_dict);
+     }
+     dict_name = RealizeResource(std::move(pIndirectFont), "Font");

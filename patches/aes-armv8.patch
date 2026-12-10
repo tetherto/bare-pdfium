@@ -1,0 +1,132 @@
+diff --git a/core/fdrm/fx_crypt_aes.cpp b/core/fdrm/fx_crypt_aes.cpp
+index f793917..7c5fbb5 100644
+--- a/core/fdrm/fx_crypt_aes.cpp
++++ b/core/fdrm/fx_crypt_aes.cpp
+@@ -13,6 +13,11 @@
+ #include "core/fxcrt/check_op.h"
+ #include "core/fxcrt/stl_util.h"
+ 
++#if defined(__aarch64__) && defined(__ARM_FEATURE_AES)
++#include <arm_neon.h>
++#define FX_CRYPT_AES_ARMV8
++#endif
++
+ #define mulby2(x) (((x & 0x7F) << 1) ^ (x & 0x80 ? 0x1B : 0))
+ 
+ namespace {
+@@ -447,7 +452,8 @@ constexpr std::array<uint32_t, 256> D3 = {{
+                  (Sbox[(block[(i + C2) % Nb] >> 8) & 0xFF] << 8) |   \
+                  (Sbox[(block[(i + C3) % Nb]) & 0xFF]))
+ 
+-void aes_encrypt_nb_4(CRYPT_aes_context* ctx, pdfium::span<uint32_t, 4> block) {
++[[maybe_unused]] void aes_encrypt_nb_4(CRYPT_aes_context* ctx,
++                                       pdfium::span<uint32_t, 4> block) {
+   const int C1 = 1;
+   const int C2 = 2;
+   const int C3 = 3;
+@@ -491,7 +497,8 @@ void aes_encrypt_nb_4(CRYPT_aes_context* ctx, pdfium::span<uint32_t, 4> block) {
+                  (Sboxinv[(block[(i + C2) % Nb] >> 8) & 0xFF] << 8) |   \
+                  (Sboxinv[(block[(i + C3) % Nb]) & 0xFF]))
+ 
+-void aes_decrypt_nb_4(CRYPT_aes_context* ctx, pdfium::span<uint32_t, 4> block) {
++[[maybe_unused]] void aes_decrypt_nb_4(CRYPT_aes_context* ctx,
++                                       pdfium::span<uint32_t, 4> block) {
+   const int C1 = 4 - 1;
+   const int C2 = 4 - 2;
+   const int C3 = 4 - 3;
+@@ -524,6 +531,41 @@ void aes_decrypt_nb_4(CRYPT_aes_context* ctx, pdfium::span<uint32_t, 4> block) {
+ #undef FMAKEWORD
+ #undef LASTWORD
+ 
++#if defined(FX_CRYPT_AES_ARMV8)
++using RoundKeys = std::array<uint8x16_t, CRYPT_aes_context::kMaxNr + 1>;
++
++uint8x16_t LoadWords(pdfium::span<const uint32_t, 4> words) {
++  return vrev32q_u8(vreinterpretq_u8_u32(vld1q_u32(words.data())));
++}
++
++void StoreWords(uint8x16_t bytes, pdfium::span<uint32_t, 4> words) {
++  vst1q_u32(words.data(), vreinterpretq_u32_u8(vrev32q_u8(bytes)));
++}
++
++RoundKeys LoadRoundKeys(pdfium::span<const uint32_t> schedule, size_t rounds) {
++  RoundKeys keys;
++  for (size_t i = 0; i <= rounds; i++) {
++    keys[i] = LoadWords(
++        schedule.subspan(i * CRYPT_aes_context::kBlockSize).first<4u>());
++  }
++  return keys;
++}
++
++uint8x16_t EncryptBlock(const RoundKeys& keys, size_t rounds, uint8x16_t block) {
++  for (size_t i = 0; i + 1 < rounds; i++) {
++    block = vaesmcq_u8(vaeseq_u8(block, keys[i]));
++  }
++  return veorq_u8(vaeseq_u8(block, keys[rounds - 1]), keys[rounds]);
++}
++
++uint8x16_t DecryptBlock(const RoundKeys& keys, size_t rounds, uint8x16_t block) {
++  for (size_t i = 0; i + 1 < rounds; i++) {
++    block = vaesimcq_u8(vaesdq_u8(block, keys[i]));
++  }
++  return veorq_u8(vaesdq_u8(block, keys[rounds - 1]), keys[rounds]);
++}
++#endif
++
+ }  // namespace
+ 
+ void CRYPT_AESSetKey(CRYPT_aes_context* ctx, pdfium::span<const uint8_t> key) {
+@@ -593,6 +635,20 @@ void CRYPT_AESDecrypt(CRYPT_aes_context* ctx,
+   CHECK_EQ((src.size() & 15), 0);
+   CHECK_EQ(src.size(), dest.size());
+ 
++#if defined(FX_CRYPT_AES_ARMV8)
++  CHECK_NE(ctx->Nr, 0u);
++  const RoundKeys keys = LoadRoundKeys(ctx->invkeysched, ctx->Nr);
++  uint8x16_t chain = LoadWords(pdfium::span(ctx->iv).first<4u>());
++  while (!src.empty()) {
++    const uint8x16_t block = vld1q_u8(src.first<16u>().data());
++    vst1q_u8(dest.first<16u>().data(),
++             veorq_u8(DecryptBlock(keys, ctx->Nr, block), chain));
++    chain = block;
++    src = src.subspan<16u>();
++    dest = dest.subspan<16u>();
++  }
++  StoreWords(chain, pdfium::span(ctx->iv).first<4u>());
++#else
+   std::array<uint32_t, 4> iv;
+   std::array<uint32_t, 4> x;
+   std::array<uint32_t, 4> ct;
+@@ -611,12 +667,26 @@ void CRYPT_AESDecrypt(CRYPT_aes_context* ctx,
+     }
+   }
+   fxcrt::Copy(iv, pdfium::span(ctx->iv).first<4u>());
++#endif
+ }
+ 
+ void CRYPT_AESEncrypt(CRYPT_aes_context* ctx,
+                       pdfium::span<uint8_t> dest,
+                       pdfium::span<const uint8_t> src) {
+   CHECK_EQ((src.size() & 15), 0);
++#if defined(FX_CRYPT_AES_ARMV8)
++  CHECK_NE(ctx->Nr, 0u);
++  const RoundKeys keys = LoadRoundKeys(ctx->keysched, ctx->Nr);
++  uint8x16_t chain = LoadWords(pdfium::span(ctx->iv).first<4u>());
++  while (!src.empty()) {
++    chain = EncryptBlock(
++        keys, ctx->Nr, veorq_u8(chain, vld1q_u8(src.first<16u>().data())));
++    vst1q_u8(dest.first<16u>().data(), chain);
++    src = src.subspan<16u>();
++    dest = dest.subspan<16u>();
++  }
++  StoreWords(chain, pdfium::span(ctx->iv).first<4u>());
++#else
+   auto ctx_iv = pdfium::span(ctx->iv).first<4u>();
+   while (!src.empty()) {
+     for (auto& iv_element : ctx_iv) {
+@@ -629,4 +699,5 @@ void CRYPT_AESEncrypt(CRYPT_aes_context* ctx,
+       dest = dest.subspan(4u);
+     }
+   }
++#endif
+ }

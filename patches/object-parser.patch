@@ -1,0 +1,200 @@
+diff --git a/core/fpdfapi/parser/cpdf_syntax_parser.cpp b/core/fpdfapi/parser/cpdf_syntax_parser.cpp
+index ee91e03..f11d1ca 100644
+--- a/core/fpdfapi/parser/cpdf_syntax_parser.cpp
++++ b/core/fpdfapi/parser/cpdf_syntax_parser.cpp
+@@ -29,6 +29,7 @@
+ #include "core/fxcrt/fixed_size_data_vector.h"
+ #include "core/fxcrt/fx_extension.h"
+ #include "core/fxcrt/fx_safe_types.h"
++#include "core/fxcrt/stl_util.h"
+ 
+ namespace {
+ 
+@@ -500,14 +501,20 @@ void CPDF_SyntaxParser::RecordingToNextWord() {
+   pos_--;
+ }
+ 
+-CPDF_SyntaxParser::WordResult CPDF_SyntaxParser::GetNextWord() {
++ByteStringView CPDF_SyntaxParser::GetNextWordView(bool* is_number) {
+   CPDF_ReadValidator::ScopedSession read_session(GetValidator());
+   WordType word_type = GetNextWordInternal();
+-  ByteStringView word;
+-  if (!GetValidator()->has_read_problems()) {
+-    word = ByteStringView(pdfium::span(word_buffer_).first(word_size_));
++  *is_number = word_type == WordType::kNumber;
++  if (GetValidator()->has_read_problems()) {
++    return ByteStringView();
+   }
+-  return {ByteString(word), word_type == WordType::kNumber};
++  return ByteStringView(pdfium::span(word_buffer_).first(word_size_));
++}
++
++CPDF_SyntaxParser::WordResult CPDF_SyntaxParser::GetNextWord() {
++  bool is_number;
++  ByteStringView word = GetNextWordView(&is_number);
++  return {ByteString(word), is_number};
+ }
+ 
+ ByteString CPDF_SyntaxParser::PeekNextWord() {
+@@ -543,26 +550,36 @@ RetainPtr<CPDF_Object> CPDF_SyntaxParser::GetObjectBodyInternal(
+   }
+ 
+   FX_FILESIZE SavedObjPos = pos_;
+-  WordResult word_result = GetNextWord();
+-  const ByteString& word = word_result.word;
++  bool is_number;
++  const ByteStringView word = GetNextWordView(&is_number);
+   if (word.IsEmpty()) {
+     return nullptr;
+   }
+ 
+-  if (word_result.is_number) {
++  if (is_number) {
++    std::array<uint8_t, sizeof(word_buffer_)> number_buffer;
++    const size_t number_size = word.GetLength();
++    fxcrt::Copy(word.unsigned_span(),
++                pdfium::span(number_buffer).first(number_size));
++    number_buffer[number_size] = 0;
++    const ByteStringView number(
++        pdfium::span(number_buffer).first(number_size));
++
+     AutoRestorer<FX_FILESIZE> pos_restorer(&pos_);
+-    WordResult nextword = GetNextWord();
+-    if (!nextword.is_number) {
+-      return pdfium::MakeRetain<CPDF_Number>(word.AsStringView());
++    bool next_is_number;
++    GetNextWordView(&next_is_number);
++    if (!next_is_number) {
++      return pdfium::MakeRetain<CPDF_Number>(number);
+     }
+ 
+-    WordResult nextword2 = GetNextWord();
+-    if (nextword2.word != "R") {
+-      return pdfium::MakeRetain<CPDF_Number>(word.AsStringView());
++    bool unused;
++    if (GetNextWordView(&unused) != ByteStringView("R")) {
++      return pdfium::MakeRetain<CPDF_Number>(number);
+     }
+ 
+     pos_restorer.AbandonRestoration();
+-    uint32_t refnum = FXSYS_atoui(word.c_str());
++    uint32_t refnum =
++        FXSYS_atoui(reinterpret_cast<const char*>(number_buffer.data()));
+     if (refnum == CPDF_Object::kInvalidObjNum) {
+       return nullptr;
+     }
+@@ -570,22 +587,22 @@ RetainPtr<CPDF_Object> CPDF_SyntaxParser::GetObjectBodyInternal(
+     return pdfium::MakeRetain<CPDF_Reference>(pObjList, refnum);
+   }
+ 
+-  if (word == "true" || word == "false") {
+-    return pdfium::MakeRetain<CPDF_Boolean>(word == "true");
++  if (word == ByteStringView("true") || word == ByteStringView("false")) {
++    return pdfium::MakeRetain<CPDF_Boolean>(word == ByteStringView("true"));
+   }
+ 
+-  if (word == "null") {
++  if (word == ByteStringView("null")) {
+     return pdfium::MakeRetain<CPDF_Null>();
+   }
+ 
+-  if (word == "(") {
++  if (word == ByteStringView("(")) {
+     return pdfium::MakeRetain<CPDF_String>(pool_, ReadString());
+   }
+-  if (word == "<") {
++  if (word == ByteStringView("<")) {
+     return pdfium::MakeRetain<CPDF_String>(pool_, ReadHexString(),
+                                            CPDF_String::DataType::kIsHex);
+   }
+-  if (word == "[") {
++  if (word == ByteStringView("[")) {
+     auto pArray = pdfium::MakeRetain<CPDF_Array>();
+     while (RetainPtr<CPDF_Object> pObj =
+                GetObjectBodyInternal(pObjList, ParseType::kLoose)) {
+@@ -603,22 +620,22 @@ RetainPtr<CPDF_Object> CPDF_SyntaxParser::GetObjectBodyInternal(
+     return pdfium::MakeRetain<CPDF_Name>(
+         pool_, PDF_NameDecode(ByteStringView(word_span).Substr(1)));
+   }
+-  if (word == "<<") {
++  if (word == ByteStringView("<<")) {
+     RetainPtr<CPDF_Dictionary> dict =
+         pdfium::MakeRetain<CPDF_Dictionary>(pool_);
+     while (true) {
+-      WordResult inner_word_result = GetNextWord();
+-      const ByteString& inner_word = inner_word_result.word;
++      bool unused;
++      const ByteStringView inner_word = GetNextWordView(&unused);
+       if (inner_word.IsEmpty()) {
+         return nullptr;
+       }
+ 
+       FX_FILESIZE SavedPos = pos_ - inner_word.GetLength();
+-      if (inner_word == ">>") {
++      if (inner_word == ByteStringView(">>")) {
+         break;
+       }
+ 
+-      if (inner_word == "endobj") {
++      if (inner_word == ByteStringView("endobj")) {
+         pos_ = SavedPos;
+         break;
+       }
+@@ -626,7 +643,7 @@ RetainPtr<CPDF_Object> CPDF_SyntaxParser::GetObjectBodyInternal(
+         continue;
+       }
+ 
+-      ByteString key = PDF_NameDecode(inner_word.AsStringView());
++      ByteString key = PDF_NameDecode(inner_word);
+       if (key.IsEmpty() && parse_type == ParseType::kLoose) {
+         continue;
+       }
+@@ -650,13 +667,14 @@ RetainPtr<CPDF_Object> CPDF_SyntaxParser::GetObjectBodyInternal(
+     }
+ 
+     AutoRestorer<FX_FILESIZE> pos_restorer(&pos_);
+-    if (GetNextWord().word != "stream") {
++    bool unused;
++    if (GetNextWordView(&unused) != ByteStringView("stream")) {
+       return dict;
+     }
+     pos_restorer.AbandonRestoration();
+     return ReadStream(std::move(dict));
+   }
+-  if (word == ">>") {
++  if (word == ByteStringView(">>")) {
+     pos_ = SavedObjPos;
+   }
+ 
+@@ -1005,7 +1023,3 @@ FX_FILESIZE CPDF_SyntaxParser::FindTag(ByteStringView tag) {
+   }
+ }
+ 
+-bool CPDF_SyntaxParser::IsPositionRead(FX_FILESIZE pos) const {
+-  return buf_offset_ <= pos &&
+-         pos < static_cast<FX_FILESIZE>(buf_offset_ + file_buf_.size());
+-}
+diff --git a/core/fpdfapi/parser/cpdf_syntax_parser.h b/core/fpdfapi/parser/cpdf_syntax_parser.h
+index 183aee5..32612d2 100644
+--- a/core/fpdfapi/parser/cpdf_syntax_parser.h
++++ b/core/fpdfapi/parser/cpdf_syntax_parser.h
+@@ -101,6 +101,7 @@ class CPDF_SyntaxParser {
+   bool ReadBlockAt(FX_FILESIZE read_pos);
+   bool GetCharAtBackward(FX_FILESIZE pos, uint8_t* ch);
+   WordType GetNextWordInternal();
++  ByteStringView GetNextWordView(bool* is_number);
+   bool IsWholeWord(FX_FILESIZE startpos,
+                    FX_FILESIZE limit,
+                    ByteStringView tag,
+@@ -111,7 +112,10 @@ class CPDF_SyntaxParser {
+   FX_FILESIZE FindStreamEndPos();
+   RetainPtr<CPDF_Stream> ReadStream(RetainPtr<CPDF_Dictionary> dict);
+ 
+-  bool IsPositionRead(FX_FILESIZE pos) const;
++  bool IsPositionRead(FX_FILESIZE pos) const {
++    return buf_offset_ <= pos &&
++           pos < static_cast<FX_FILESIZE>(buf_offset_ + file_buf_.size());
++  }
+ 
+   RetainPtr<CPDF_Object> GetObjectBodyInternal(
+       CPDF_IndirectObjectHolder* pObjList,

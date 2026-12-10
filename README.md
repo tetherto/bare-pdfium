@@ -53,7 +53,10 @@ doc.close()
 - `open(bytes)` vs `openFile(path)` — `open` copies the whole file into memory and
   holds it for the document's life; `openFile` hands PDFium a read callback so it
   pulls pages from disk on demand, which keeps a large PDF from sitting in memory
-  twice. The returned handle is identical either way.
+  twice. On macOS and iOS, `open` shares a buffer of 256 KB or more with the
+  caller copy-on-write instead of copying it, so the document still sees the
+  bytes as they were when it was opened. The returned handle is identical either
+  way.
 - `pageFlags(page)` — `hasImage` is true when the page's images cover more than
   ~5% of it between them, so a figure sliced into tiles counts while a lone
   decoration does not. An image drawn under 8pt across is a rule or a sliver and
@@ -481,9 +484,11 @@ const same = pdfium.compose([
   GitHub tables, rules, `\pagebreak` and images. An image draws only from a
   `data:` URI, as the input is a string with no files beside it; any other
   source prints its alt text.
-- Images are PNG or JPEG bytes. JPEGs are embedded as they are, and PNGs are
-  decoded with [`bare-png`](https://github.com/holepunchto/bare-png), loaded only
-  when one is used. A PNG with no transparency is stored without an alpha mask.
+- Images are PNG or JPEG bytes. JPEGs are embedded as they are. A PNG that is
+  8-bit RGB or RGBA, not interlaced and intact is decoded by the addon itself;
+  any other PNG is decoded with
+  [`bare-png`](https://github.com/holepunchto/bare-png), loaded only when one is
+  used. A PNG with no transparency is stored without an alpha mask.
 - An image used more than once is stored once: every use draws the same
   embedded copy. `compose` does this for repeated blocks with the same `data`;
   `draw` does it within a document when you pass the same `Buffer` again.
@@ -651,7 +656,48 @@ that several characters share by the plain character in a new font's
 `ToUnicode`, rather than a control code or a radical, and lets text in a new
 font find any character the font's own character map draws. `harfbuzz-atexit`
 lets HarfBuzz, which cuts embedded fonts to their glyphs and shapes emoji, free
-its lazily made globals at exit. Then build PDFium for a target from
+its lazily made globals at exit. `page-resource-check` stops the
+`lazy-shared-object-scan` check from aborting on a page tree entry that is not
+a page.
+
+Five patches add entry points the binding calls: `page-insert` adds
+`FPDFPage_Insert`, which adds a page without loading it,
+`page-without-content` adds `FPDF_LoadPageWithoutContent` for the calls that
+only read a page's dictionary, `shared-fonts` loads font dictionaries that
+are equal once per document and writes one per document, `png-inflate` adds
+`FPDF_InflateSegments` and `FPDF_Crc32` for the binding's PNG decoder, and
+`rendered-bitmap-rgba` adds `FPDFImageObj_GetRenderedBitmapRGBA`.
+
+The rest make PDFium faster and leave what it reads, renders and extracts as
+it was: `aes-armv8`, `clone-visited`, `encoding-lookup`, `faster-font-load`,
+`faster-text-layer`, `flate-rows`, `font-embedding`, `font-tables`,
+`glyph-lookup`, `object-parser`, `object-tree-traversal`, `opaque-span`,
+`page-image-streaming`, `parse-and-write-paths`, `quicker-create`,
+`recent-objects`, `short-compare`, `stretch-rows`, `text-blend`,
+`xref-entries` and `xref-storage`. The commit that added each one says what it
+changes. Some trade something for the time they save:
+
+- `deflate-level` compresses the streams PDFium writes at zlib level 3 instead
+  of 6. Content streams come out about 5% larger.
+- `recent-fonts` and `recent-glyphs` keep some font data after the documents
+  using it close, so the next document neither reads the files nor draws the
+  glyphs again: the system font files PDFium loaded last, up to 4 MB, and the
+  glyphs it rasterised from system and built-in fonts together with the font
+  files those glyphs come from, up to 8 MB. A font file larger than its limit
+  is never kept.
+- `stream-data-on-demand` and `stream-in-place` read a stream's bytes from the
+  document's source when they are used, in place when the document was opened
+  from memory, instead of copying every stream at parse time. A stream
+  therefore needs its document's source for as long as it lives, which holds
+  for every stream the binding hands out.
+- `read-ahead-inflate` and `stream-encoding-threads` use more than one thread:
+  an image of 256 KB or more is inflated on a second thread while its rows are
+  converted and scaled, and a save compresses a new document's streams of
+  32 KB or more on up to eight threads. The binding likewise decodes the PNG
+  images of one `draw` or `compose` call on up to eight threads. All of them
+  join before the call returns or the document closes.
+
+Then build PDFium for a target from
 [`gn/target/`](gn/target). Revert the patches with `git apply --reverse` before the next
 `gclient sync`, which needs a clean tree:
 
@@ -686,6 +732,17 @@ npm test
 `.clang-format`. CI also builds a debug Linux addon and Bare with AddressSanitizer
 and runs the tests under LeakSanitizer, with `test/leaks.txt` suppressing leaks
 known in the JavaScript engine.
+
+`npm run bench` times every operation on fixed documents and prints the median
+of seven rounds for each. `--lib <dir>` times another build of the library
+against the same documents, `--filter <regexp>` picks operations, `--rounds <n>`
+sets the number of rounds and `--out <file>` writes the timings as JSON. The
+documents are generated on the first run and kept in `bench/fixtures/`.
+`bare bench/compare.js <dir>` prints a table from the `base-*.json` and
+`new-*.json` timings in a directory. The Benchmark workflow does both on Linux,
+macOS and Windows against a published version: start it by hand from the
+Actions tab. It reports the table in each job's summary and never fails on the
+numbers.
 
 `.github/actions/pdfium` runs these steps in CI. `test/render.js` compares renders
 against the expected PNGs from PDFium's own pixel tests, byte for byte.
