@@ -24,7 +24,7 @@ index 588e1e9..3630f40 100644
      case CIDCoding::kUNKNOWN:
        return 0;
 diff --git a/fpdfsdk/fpdf_edittext.cpp b/fpdfsdk/fpdf_edittext.cpp
-index 727d302..0384175 100644
+index 9e8ec8f..97f0316 100644
 --- a/fpdfsdk/fpdf_edittext.cpp
 +++ b/fpdfsdk/fpdf_edittext.cpp
 @@ -232,6 +232,16 @@ RetainPtr<CPDF_Font> LoadSimpleFont(CPDF_Document* doc,
@@ -44,26 +44,31 @@ index 727d302..0384175 100644
  RetainPtr<CPDF_Font> LoadCompositeFont(CPDF_Document* doc,
                                         std::unique_ptr<CFX_Font> font,
                                         pdfium::span<const uint8_t> font_data,
-@@ -259,14 +269,20 @@ RetainPtr<CPDF_Font> LoadCompositeFont(CPDF_Document* doc,
-   cid_font_dict->SetNewFor<CPDF_Reference>("FontDescriptor", doc,
-                                            font_descriptor_dict->GetObjNum());
- 
--  std::multimap<uint32_t, uint32_t> to_unicode;
-+  std::map<uint32_t, uint32_t> unicode_for_glyph;
-   std::map<uint32_t, uint32_t> widths;
-   for (const auto& item : char_codes_and_indices) {
-     if (!pdfium::Contains(widths, item.glyph_index)) {
-       widths[item.glyph_index] = font->GetGlyphWidth(item.glyph_index);
-     }
--    to_unicode.emplace(item.glyph_index, item.char_code);
-+    auto [it, inserted] =
-+        unicode_for_glyph.emplace(item.glyph_index, item.char_code);
-+    if (!inserted && IsAlias(it->second) && !IsAlias(item.char_code)) {
-+      it->second = item.char_code;
+@@ -268,12 +278,23 @@ RetainPtr<CPDF_Font> LoadCompositeFont(CPDF_Document* doc,
+                    [](const auto& lhs, const auto& rhs) {
+                      return lhs.first < rhs.first;
+                    });
++  size_t kept = 0;
++  for (size_t i = 0; i < to_unicode.size(); ++i) {
++    const std::pair<uint32_t, uint32_t> item = to_unicode[i];
++    if (kept > 0 && to_unicode[kept - 1].first == item.first) {
++      uint32_t& chosen = to_unicode[kept - 1].second;
++      if (IsAlias(chosen) && !IsAlias(item.second)) {
++        chosen = item.second;
++      }
++      continue;
 +    }
++    to_unicode[kept++] = item;
++  }
++  to_unicode.resize(kept);
+   std::vector<std::pair<uint32_t, uint32_t>> widths;
++  widths.reserve(kept);
+   for (const auto& item : to_unicode) {
+-    if (widths.empty() || widths.back().first != item.first) {
+-      widths.emplace_back(item.first,
+-                          font->GetGlyphWidthImpl(item.first, 0, 0));
+-    }
++    widths.emplace_back(item.first, font->GetGlyphWidthImpl(item.first, 0, 0));
    }
-+  std::multimap<uint32_t, uint32_t> to_unicode(unicode_for_glyph.begin(),
-+                                               unicode_for_glyph.end());
    cid_font_dict->SetNewFor<CPDF_Reference>(
        "W", doc, doc->AddIndirectObject(CreateWidthsArray(widths)));
- 
