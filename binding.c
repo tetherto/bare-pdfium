@@ -11,6 +11,8 @@
 #include <fpdf_searchex.h>
 #include <fpdf_text.h>
 #include <fpdfview.h>
+#include <hb-ot.h>
+#include <hb.h>
 #include <js.h>
 #include <math.h>
 #include <stdbool.h>
@@ -21,6 +23,7 @@
 #include <unicode/uclean.h>
 #include <utf.h>
 #include <uv.h>
+#include <zlib.h>
 
 // PDFium is not thread-safe and wants a single process-lifetime init; there is
 // no matching destroy — the library lives for the life of the process.
@@ -76,6 +79,7 @@ static const int BARE_PDFIUM_MIN_IMAGE_PX = 8;
   V(DRAW_LINE, "EDIT", "failed to create line") \
   V(DRAW_LINK, "EDIT", "failed to create link") \
   V(IMAGE, "IMAGE", "failed to load image") \
+  V(XOBJECT, "EDIT", "failed to place a page as a form") \
   V(MOVE, "EDIT", "failed to move pages") \
   V(FLATTEN, "EDIT", "failed to flatten page") \
   V(SEARCH, "PAGE", "failed to search the page")
@@ -3732,6 +3736,288 @@ bare_pdfium_load_image(js_env_t *env, js_callback_info_t *info) {
   return result;
 }
 
+// PDFium's edit API creates no Type 3 font, but copies in one used by a page it places as a form
+static const char *
+bare_pdfium__load_form(bare_pdfium_doc_t *handle, const uint8_t *data, size_t len) {
+  if (len == 0 || len > INT32_MAX) return BARE_PDFIUM_E_XOBJECT;
+
+  bare_pdfium_image_t *images = realloc(handle->images, (handle->image_count + 1) * sizeof(bare_pdfium_image_t));
+  if (images == NULL) return BARE_PDFIUM_E_MEMORY;
+  handle->images = images;
+
+  FPDF_DOCUMENT source = FPDF_LoadMemDocument(data, (int) len, NULL);
+  if (source == NULL) return BARE_PDFIUM_E_XOBJECT;
+
+  double width = 0, height = 0;
+  FPDF_XOBJECT xobject = NULL;
+  if (FPDF_GetPageSizeByIndex(source, 0, &width, &height) && width > 0 && height > 0) {
+    xobject = FPDF_NewXObjectFromPage(handle->doc, source, 0);
+  }
+  FPDF_CloseDocument(source);
+  if (xobject == NULL) return BARE_PDFIUM_E_XOBJECT;
+
+  handle->images[handle->image_count++] = (bare_pdfium_image_t){xobject, width, height};
+  return NULL;
+}
+
+static js_value_t *
+bare_pdfium_load_form(js_env_t *env, js_callback_info_t *info) {
+  int err;
+
+  size_t argc = 2;
+  js_value_t *argv[2];
+
+  err = js_get_callback_info(env, info, &argc, argv, NULL, NULL);
+  assert(err == 0);
+
+  bare_pdfium_doc_t *handle = bare_pdfium__handle(env, argv[0]);
+  if (!bare_pdfium__usable(env, handle)) return NULL;
+
+  void *data;
+  size_t len;
+  err = js_get_typedarray_info(env, argv[1], NULL, &data, &len, NULL, NULL);
+  assert(err == 0);
+
+  bare_pdfium__lock();
+  const char *error = bare_pdfium__load_form(handle, (const uint8_t *) data, len);
+  size_t index = handle->image_count - 1;
+  bare_pdfium__unlock();
+
+  if (error) {
+    bare_pdfium__throw(env, error);
+    return NULL;
+  }
+
+  js_value_t *result;
+  err = js_create_uint32(env, (uint32_t) index, &result);
+  assert(err == 0);
+  return result;
+}
+
+// Flate, for a stream written with PNG's row filters, which PDFium's own save does not apply
+static js_value_t *
+bare_pdfium_deflate(js_env_t *env, js_callback_info_t *info) {
+  int err;
+
+  size_t argc = 1;
+  js_value_t *argv[1];
+
+  err = js_get_callback_info(env, info, &argc, argv, NULL, NULL);
+  assert(err == 0);
+
+  void *data;
+  size_t len;
+  err = js_get_typedarray_info(env, argv[0], NULL, &data, &len, NULL, NULL);
+  assert(err == 0);
+
+  // the best level took seven times as long on an emoji's pixels to save 1.4% of their bytes
+  uLongf packed_len = len > INT32_MAX ? 0 : compressBound((uLong) len);
+  uint8_t *packed = packed_len ? malloc(packed_len) : NULL;
+  if (packed == NULL || compress2(packed, &packed_len, data, (uLong) len, Z_DEFAULT_COMPRESSION) != Z_OK) {
+    free(packed);
+    bare_pdfium__throw(env, BARE_PDFIUM_E_MEMORY);
+    return NULL;
+  }
+
+  js_value_t *store, *result;
+  void *copy;
+  err = js_create_arraybuffer(env, packed_len, &copy, &store);
+  assert(err == 0);
+  memcpy(copy, packed, packed_len);
+  free(packed);
+  err = js_create_typedarray(env, js_uint8array, packed_len, store, 0, &result);
+  assert(err == 0);
+  return result;
+}
+
+// The font's bytes stay the caller's: HarfBuzz reads them in place for the length of one call
+static hb_font_t *
+bare_pdfium__shaping_font(js_env_t *env, js_value_t *bytes, js_value_t *index) {
+  int err;
+
+  void *data;
+  size_t len;
+  err = js_get_typedarray_info(env, bytes, NULL, &data, &len, NULL, NULL);
+  assert(err == 0);
+
+  uint32_t face_index;
+  err = js_get_value_uint32(env, index, &face_index);
+  assert(err == 0);
+
+  if (len > UINT32_MAX) len = 0;
+
+  hb_blob_t *blob = hb_blob_create((const char *) data, (unsigned int) len, HB_MEMORY_MODE_READONLY, NULL, NULL);
+  hb_face_t *face = hb_face_create(blob, face_index);
+  hb_blob_destroy(blob);
+  hb_font_t *font = hb_font_create(face);
+  hb_face_destroy(face);
+  return font;
+}
+
+// No real glyph stacks this many layers; past it the glyph is left out
+static const unsigned int BARE_PDFIUM_MAX_LAYERS = 4096;
+
+static void
+bare_pdfium__set_number(js_env_t *env, js_value_t *object, const char *name, double number) {
+  js_value_t *value;
+  int err = js_create_double(env, number, &value);
+  assert(err == 0);
+  err = js_set_named_property(env, object, name, value);
+  assert(err == 0);
+}
+
+// { unitsPerEm, glyphs }, a glyph being its id, the UTF-16 index of its text, advance and offset
+static js_value_t *
+bare_pdfium_shape(js_env_t *env, js_callback_info_t *info) {
+  int err;
+
+  size_t argc = 3;
+  js_value_t *argv[3];
+
+  err = js_get_callback_info(env, info, &argc, argv, NULL, NULL);
+  assert(err == 0);
+
+  hb_font_t *font = bare_pdfium__shaping_font(env, argv[0], argv[1]);
+
+  size_t text_len;
+  err = js_get_value_string_utf16le(env, argv[2], NULL, 0, &text_len);
+  assert(err == 0);
+  utf16_t *text = bare_pdfium__utf16(env, argv[2]);
+
+  hb_buffer_t *buffer = hb_buffer_create();
+  // a cluster per character, so each glyph names exactly the text it draws
+  hb_buffer_set_cluster_level(buffer, HB_BUFFER_CLUSTER_LEVEL_MONOTONE_CHARACTERS);
+  hb_buffer_add_utf16(buffer, text, (int) text_len, 0, (int) text_len);
+  hb_buffer_set_direction(buffer, HB_DIRECTION_LTR);
+  hb_buffer_guess_segment_properties(buffer);
+  hb_shape(font, buffer, NULL, 0);
+
+  unsigned int count = 0;
+  hb_glyph_info_t *infos = hb_buffer_get_glyph_infos(buffer, &count);
+  hb_glyph_position_t *positions = hb_buffer_get_glyph_positions(buffer, &count);
+
+  js_value_t *store, *glyphs;
+  int32_t *out;
+  err = js_create_arraybuffer(env, (size_t) count * 5 * sizeof(int32_t), (void **) &out, &store);
+  assert(err == 0);
+  err = js_create_typedarray(env, js_int32array, (size_t) count * 5, store, 0, &glyphs);
+  assert(err == 0);
+
+  for (unsigned int i = 0; i < count; i++) {
+    out[i * 5 + 0] = (int32_t) infos[i].codepoint;
+    out[i * 5 + 1] = (int32_t) infos[i].cluster;
+    out[i * 5 + 2] = positions[i].x_advance;
+    out[i * 5 + 3] = positions[i].x_offset;
+    out[i * 5 + 4] = positions[i].y_offset;
+  }
+
+  js_value_t *result;
+  err = js_create_object(env, &result);
+  assert(err == 0);
+  bare_pdfium__set_number(env, result, "unitsPerEm", hb_face_get_upem(hb_font_get_face(font)));
+  err = js_set_named_property(env, result, "glyphs", glyphs);
+  assert(err == 0);
+
+  hb_buffer_destroy(buffer);
+  hb_font_destroy(font);
+  free(text);
+
+  return result;
+}
+
+// { png, x, y, width, height } for a bitmap strike or { layers } for COLR version 0, else null
+static js_value_t *
+bare_pdfium_glyph(js_env_t *env, js_callback_info_t *info) {
+  int err;
+
+  size_t argc = 4;
+  js_value_t *argv[4];
+
+  err = js_get_callback_info(env, info, &argc, argv, NULL, NULL);
+  assert(err == 0);
+
+  hb_font_t *font = bare_pdfium__shaping_font(env, argv[0], argv[1]);
+  hb_face_t *face = hb_font_get_face(font);
+
+  uint32_t glyph, ppem;
+  err = js_get_value_uint32(env, argv[2], &glyph);
+  assert(err == 0);
+  err = js_get_value_uint32(env, argv[3], &ppem);
+  assert(err == 0);
+
+  // the smallest strike of at least this many pixels an em is the one read
+  hb_font_set_ppem(font, ppem, ppem);
+
+  js_value_t *result;
+  err = js_get_null(env, &result);
+  assert(err == 0);
+
+  hb_blob_t *png = hb_ot_color_glyph_reference_png(font, glyph);
+  unsigned int png_len = 0;
+  const char *png_data = hb_blob_get_data(png, &png_len);
+  hb_glyph_extents_t extents;
+
+  unsigned int layer_count = png_len > 0 ? 0 : hb_ot_color_glyph_get_layers(face, glyph, 0, NULL, NULL);
+
+  if (png_len > 0 && hb_font_get_glyph_extents(font, glyph, &extents)) {
+    js_value_t *store, *bytes;
+    void *copy;
+    err = js_create_arraybuffer(env, png_len, &copy, &store);
+    assert(err == 0);
+    memcpy(copy, png_data, png_len);
+    err = js_create_typedarray(env, js_uint8array, png_len, store, 0, &bytes);
+    assert(err == 0);
+
+    err = js_create_object(env, &result);
+    assert(err == 0);
+    err = js_set_named_property(env, result, "png", bytes);
+    assert(err == 0);
+    bare_pdfium__set_number(env, result, "x", extents.x_bearing);
+    bare_pdfium__set_number(env, result, "y", extents.y_bearing + extents.height);
+    bare_pdfium__set_number(env, result, "width", extents.width);
+    bare_pdfium__set_number(env, result, "height", -extents.height);
+  } else if (layer_count > 0 && layer_count <= BARE_PDFIUM_MAX_LAYERS) {
+    unsigned int color_count = hb_ot_color_palette_get_colors(face, 0, 0, NULL, NULL);
+    hb_ot_color_layer_t *layers = calloc(layer_count, sizeof(hb_ot_color_layer_t));
+    hb_color_t *colors = calloc(color_count ? color_count : 1, sizeof(hb_color_t));
+
+    if (layers && colors) {
+      hb_ot_color_glyph_get_layers(face, glyph, 0, &layer_count, layers);
+      hb_ot_color_palette_get_colors(face, 0, 0, &color_count, colors);
+
+      js_value_t *store, *values;
+      double *out;
+      err = js_create_arraybuffer(env, (size_t) layer_count * 5 * sizeof(double), (void **) &out, &store);
+      assert(err == 0);
+      err = js_create_typedarray(env, js_float64array, (size_t) layer_count * 5, store, 0, &values);
+      assert(err == 0);
+
+      // a layer is a glyph and its colour, with an alpha below zero to take the colour of the text
+      for (unsigned int i = 0; i < layer_count; i++) {
+        bool own = layers[i].color_index < color_count;
+        hb_color_t color = own ? colors[layers[i].color_index] : 0;
+        out[i * 5 + 0] = layers[i].glyph;
+        out[i * 5 + 1] = hb_color_get_red(color);
+        out[i * 5 + 2] = hb_color_get_green(color);
+        out[i * 5 + 3] = hb_color_get_blue(color);
+        out[i * 5 + 4] = own ? hb_color_get_alpha(color) : -1;
+      }
+
+      err = js_create_object(env, &result);
+      assert(err == 0);
+      err = js_set_named_property(env, result, "layers", values);
+      assert(err == 0);
+    }
+    free(layers);
+    free(colors);
+  }
+
+  hb_blob_destroy(png);
+  hb_font_destroy(font);
+
+  return result;
+}
+
 static js_value_t *
 bare_pdfium_exports(js_env_t *env, js_value_t *exports) {
   int err;
@@ -3787,6 +4073,10 @@ bare_pdfium_exports(js_env_t *env, js_value_t *exports) {
   V("draw", bare_pdfium_draw)
   V("drawAsync", bare_pdfium_draw_async)
   V("loadImage", bare_pdfium_load_image)
+  V("loadForm", bare_pdfium_load_form)
+  V("deflate", bare_pdfium_deflate)
+  V("shape", bare_pdfium_shape)
+  V("glyph", bare_pdfium_glyph)
   V("deletePages", bare_pdfium_delete_pages)
   V("deletePagesAsync", bare_pdfium_delete_pages_async)
   V("movePages", bare_pdfium_move_pages)

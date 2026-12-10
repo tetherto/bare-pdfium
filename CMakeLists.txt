@@ -33,13 +33,16 @@ if(NOT TARGET pdfium)
     )
   endif()
 
-  # PDFium's public headers are included by name rather than by their path in the tree, and ICU's
-  # for the cleanup the addon runs at exit.
+  # PDFium's public headers are included by name rather than by their path in the tree, ICU's for
+  # the cleanup the addon runs at exit, HarfBuzz's to shape emoji and read their glyphs, and
+  # zlib's to pack their bitmaps.
   target_include_directories(
     pdfium
     INTERFACE
       "${GN_DIR}/public"
       "${GN_DIR}/third_party/icu/source/common"
+      "${GN_DIR}/third_party/harfbuzz/src/src"
+      "${GN_DIR}/third_party/zlib"
   )
 
   # ICU is linked statically into PDFium.
