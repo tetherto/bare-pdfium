@@ -627,6 +627,7 @@ cd <path to bare-pdfium>
 bare-make generate --platform wasi --arch wasm32 -D GN_DIR=<root>/pdfium -D GN_OUT_DIR=<root>/pdfium/out/wasi-wasm32
 bare-make build
 bare-make install    # writes prebuilds/wasi-wasm32/
+TEST_HOST=wasi-wasm32 npm test
 ```
 
 `npm test` reports coverage, and `npm run lint` runs Prettier and

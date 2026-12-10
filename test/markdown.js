@@ -1,6 +1,5 @@
 const test = require('brittle')
-const png = require('bare-png')
-const pdfium = require('..')
+const { pdfium, png } = require('./host')
 
 function codeOf(fn) {
   try {

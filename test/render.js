@@ -1,8 +1,7 @@
 const test = require('brittle')
 const fs = require('bare-fs')
 const path = require('bare-path')
-const png = require('bare-png')
-const pdfium = require('..')
+const { pdfium, png } = require('./host')
 
 const fixtures = path.join(__dirname, 'fixtures', 'pdfium')
 

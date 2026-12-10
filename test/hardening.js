@@ -1,7 +1,7 @@
 const test = require('brittle')
 const fs = require('bare-fs')
 const path = require('bare-path')
-const pdfium = require('..')
+const { pdfium, wasm } = require('./host')
 
 function fixture(name) {
   return fs.readFileSync(path.join(__dirname, 'fixtures', 'hostile', name))
@@ -209,7 +209,7 @@ test('draw rejects fake decoded images and odd font inputs', (t) => {
   doc.close()
 })
 
-test('save of an encrypted document keeps XMP metadata encrypted', (t) => {
+test('save of an encrypted document keeps XMP metadata encrypted', { skip: wasm }, (t) => {
   const locked = pdfium.encrypt(metadataPdf('XMPSECRET'), 'pw')
   t.absent(locked.toString('latin1').includes('XMPSECRET'), 'encrypt hides the metadata')
   const doc = pdfium.open(locked, { password: 'pw' })
@@ -220,7 +220,7 @@ test('save of an encrypted document keeps XMP metadata encrypted', (t) => {
   t.is(pdfium.pageCount(saved, { password: 'pw' }), 1)
 })
 
-test('encrypt rejects owner passwords that would lift the restrictions', (t) => {
+test('encrypt rejects owner passwords that would lift the restrictions', { skip: wasm }, (t) => {
   t.is(
     codeOf(() => pdfium.encrypt(textPdf(), '', { ownerPassword: '' })),
     'INVALID_ARGUMENT'
@@ -239,7 +239,7 @@ test('encrypt rejects owner passwords that would lift the restrictions', (t) => 
   )
 })
 
-test('passwords round-trip: NUL rejected, long and normalized ones reopen', (t) => {
+test('passwords round-trip: NUL rejected, long and normalized ones reopen', { skip: wasm }, (t) => {
   const pdf = textPdf()
   t.is(
     codeOf(() => pdfium.encrypt(pdf, 'a\0b')),
@@ -257,7 +257,7 @@ test('passwords round-trip: NUL rejected, long and normalized ones reopen', (t) 
   t.is(pdfium.pageCount(pdfium.encrypt(pdf, 'ﬁle'), { password: 'file' }), 1, 'ligature')
 })
 
-test('encrypt keeps objects whose names look like structural keys', (t) => {
+test('encrypt keeps objects whose names look like structural keys', { skip: wasm }, (t) => {
   for (const name of [
     'checkbox_length.pdf',
     'name_value_length.pdf',
@@ -286,12 +286,12 @@ test('encrypt keeps objects whose names look like structural keys', (t) => {
   }
 })
 
-test('encrypt numbers its dictionary above dangling references', (t) => {
+test('encrypt numbers its dictionary above dangling references', { skip: wasm }, (t) => {
   const pdf = fixture('m0052_bug_1286_flip.pdf')
   t.is(pdfium.pageCount(pdfium.encrypt(pdf, 'pw'), { password: 'pw' }), pdfium.pageCount(pdf))
 })
 
-test('encrypt writes a sparse xref for huge object numbers', (t) => {
+test('encrypt writes a sparse xref for huge object numbers', { skip: wasm }, (t) => {
   const pdf = fixture('big_objnum_8388607.pdf')
   const out = pdfium.encrypt(pdf, 'pw')
   t.ok(out.length < 10000, `${out.length} bytes`)

@@ -1,8 +1,7 @@
 const test = require('brittle')
 const fs = require('bare-fs')
 const path = require('bare-path')
-const png = require('bare-png')
-const pdfium = require('..')
+const { pdfium, png, wasm } = require('./host')
 
 const JPEG = fs.readFileSync(path.join(__dirname, 'fixtures', 'compose', 'photo.jpg'))
 
@@ -479,7 +478,7 @@ test('compose draws any script with a TrueType font', { skip: !TRUETYPE }, (t) =
   t.ok(texts(pdf)[0].includes(text))
 })
 
-test('compose can encrypt what it writes', async (t) => {
+test('compose can encrypt what it writes', { skip: wasm }, async (t) => {
   const pdf = pdfium.compose('Secret plans', { encrypt: { password: 'pw' } })
   t.exception(() => pdfium.open(pdf))
   t.ok([...pdfium.textPages(pdf, { password: 'pw' })][0].text.includes('Secret plans'))
