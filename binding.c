@@ -3810,9 +3810,10 @@ bare_pdfium_deflate(js_env_t *env, js_callback_info_t *info) {
   err = js_get_typedarray_info(env, argv[0], NULL, &data, &len, NULL, NULL);
   assert(err == 0);
 
+  // the best level took seven times as long on an emoji's pixels to save 1.4% of their bytes
   uLongf packed_len = len > INT32_MAX ? 0 : compressBound((uLong) len);
   uint8_t *packed = packed_len ? malloc(packed_len) : NULL;
-  if (packed == NULL || compress2(packed, &packed_len, data, (uLong) len, Z_BEST_COMPRESSION) != Z_OK) {
+  if (packed == NULL || compress2(packed, &packed_len, data, (uLong) len, Z_DEFAULT_COMPRESSION) != Z_OK) {
     free(packed);
     bare_pdfium__throw(env, BARE_PDFIUM_E_MEMORY);
     return NULL;
