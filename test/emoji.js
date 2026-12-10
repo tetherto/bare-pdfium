@@ -150,6 +150,7 @@ function emojiFont({ fsType = 0, truck = GREEN, ligature = true, star = null } =
     [0x200d, 9],
     [0x2640, 8],
     [0x2b50, 4],
+    [0x1f17f, 11],
     [0x1f448, 13],
     [0x1f449, 12],
     [0x1f468, 7],
@@ -418,6 +419,21 @@ test('a pictograph Unicode shows as text stays with a font that draws it', (t) =
   const asked = pdfium.compose('a \u00a9\ufe0f b', { emojiFonts: [FONT] })
   t.is(text(asked), 'a \u00a9\ufe0f b')
   t.ok(inks(asked, [GREEN])[0] > 50, 'with the emoji selector it comes from the emoji font')
+})
+
+test('a pictograph above the first plane goes to the emoji font even when the text font maps it', (t) => {
+  // the text pipeline leaves these out whatever the font holds, so the emoji font is their only way
+  const sign = '\u{1F17F}'
+  const pdf = pdfium.compose(sign, { font: FONT, emojiFonts: [FONT] })
+  t.is(text(pdf), sign)
+  t.ok(inks(pdf, [GREEN])[0] > 50)
+})
+
+test('the spaces between emoji are read back, however wide the emoji', (t) => {
+  const wide = emojiFont({ ligature: false })
+  const line = `${TRUCK} ${COUPLE} ${TRUCK}  ${COUPLE}`
+  const pdf = pdfium.compose(line, { emojiFonts: [wide] })
+  t.is([...pdfium.textPages(pdf)][0].text, `${TRUCK} ${COUPLE} ${TRUCK} ${COUPLE}`)
 })
 
 test('an emoji no emoji font has is left out as before', (t) => {
