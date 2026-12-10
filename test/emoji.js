@@ -555,6 +555,10 @@ test('the same emoji is embedded once however often it is drawn', (t) => {
       .split(/\/Subtype\s*\/Image/).length
   t.is(images(once), 2, 'one image')
   t.is(images(often), 2, 'and still one')
+  const names = Buffer.from(often)
+    .toString('latin1')
+    .match(/\/FXX\d+ \d+ 0 R/g)
+  t.is(names.length, 2, 'and the page names the emoji and the space between them once each')
   t.is(text(often).split(TRUCK).length - 1, 200)
 })
 

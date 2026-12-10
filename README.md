@@ -643,7 +643,10 @@ nesting limit. `page-object-number` adds `FPDFPage_GetObjectNumber`, which
 lets edits find a page listed twice in the page tree. `lazy-shared-object-scan`
 makes regenerating a page's content walk the document's object tree only when
 the page's content streams might be shared, instead of on every page, which made
-`watermark` and `draw` across many pages quadratic. `tounicode-one-per-glyph` names a glyph
+`watermark` and `draw` across many pages quadratic. `xobject-resource-names`
+gives an image or form drawn many times on a page one resource name, where each
+drawing took a new one found by counting up from 1, which made a page of emoji
+or of one repeated image quadratic and its resources as long as its content. `tounicode-one-per-glyph` names a glyph
 that several characters share by the plain character in a new font's
 `ToUnicode`, rather than a control code or a radical, and lets text in a new
 font find any character the font's own character map draws. `harfbuzz-atexit`
