@@ -2,6 +2,7 @@ const test = require('brittle')
 const fs = require('bare-fs')
 const path = require('bare-path')
 const pdfium = require('..')
+const binding = require('../binding')
 
 function fixture(name) {
   return fs.readFileSync(path.join(__dirname, 'fixtures', 'hostile', name))
@@ -90,6 +91,34 @@ function bigImagePdf(width, height) {
     `<< /Length ${content.length} >>\nstream\n${content}\nendstream`,
     `<< /Type /XObject /Subtype /Image /Width ${width} /Height ${height} /ColorSpace /DeviceGray /BitsPerComponent 8 /Length 0 >>\nstream\n\nendstream`
   ])
+}
+
+function clippedImagesPdf(count) {
+  const side = 2048
+  const data = Buffer.from(binding.deflate(new Uint8Array((side / 8) * side))).toString('latin1')
+  const names = []
+  const draws = []
+  const images = []
+  for (let i = 0; i < count; i++) {
+    names.push(`/Im${i} ${i + 5} 0 R`)
+    draws.push(`q 100 0 0 100 ${(i % 20) * 10} -50 cm /Im${i} Do Q`)
+    images.push(
+      `<< /Type /XObject /Subtype /Image /Width ${side} /Height ${side} /ColorSpace /DeviceGray /BitsPerComponent 1 /Filter /FlateDecode /Length ${data.length} >>\nstream\n${data}\nendstream`
+    )
+  }
+  const content = draws.join('\n')
+  return buildPdf([
+    '<< /Type /Catalog /Pages 2 0 R >>',
+    '<< /Type /Pages /Kids [3 0 R] /Count 1 >>',
+    `<< /Type /Page /Parent 2 0 R /MediaBox [0 0 300 200] /Contents 4 0 R /Resources << /XObject << ${names.join(' ')} >> >> >>`,
+    `<< /Length ${content.length} >>\nstream\n${content}\nendstream`,
+    ...images
+  ])
+}
+
+function threadCount() {
+  const status = fs.readFileSync('/proc/self/status').toString()
+  return Number(/^Threads:\s+(\d+)$/m.exec(status)[1])
 }
 
 function codeOf(fn) {
@@ -306,6 +335,29 @@ test('a self-recursive form XObject loads within a budget', (t) => {
   t.ok(Date.now() - start < 5000, `${Date.now() - start} ms`)
   doc.close()
 })
+
+test(
+  'a page of large images cut off at its edge renders on a few threads',
+  { skip: Bare.platform !== 'linux' },
+  async (t) => {
+    const warm = pdfium.open(textPdf())
+    await warm.renderAsync(0)
+    warm.close()
+
+    const doc = pdfium.open(clippedImagesPdf(200))
+    const before = threadCount()
+    let peak = before
+    const sample = setInterval(() => {
+      peak = Math.max(peak, threadCount())
+    }, 1)
+    await doc.renderAsync(0)
+    clearInterval(sample)
+    doc.close()
+
+    t.ok(before > 0)
+    t.ok(peak - before <= 16, `${peak - before} threads above the ${before} before rendering`)
+  }
+)
 
 test('rotate and watermark touch a repeated page once', (t) => {
   const pdf = fixture('same_page_twice.pdf')

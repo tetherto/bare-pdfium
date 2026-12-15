@@ -692,10 +692,12 @@ changes. Some trade something for the time they save:
   for every stream the binding hands out.
 - `read-ahead-inflate` and `stream-encoding-threads` use more than one thread:
   an image of 256 KB or more is inflated on a second thread while its rows are
-  converted and scaled, and a save compresses a new document's streams of
-  32 KB or more on up to eight threads. The binding likewise decodes the PNG
-  images of one `draw` or `compose` call on up to eight threads. All of them
-  join before the call returns or the document closes.
+  converted and scaled, with at most eight such threads at once in the
+  process, and a save compresses a new document's streams of 32 KB or more on
+  up to eight threads. The binding likewise decodes the PNG images of one
+  `draw` or `compose` call on up to eight threads. An inflating thread is
+  joined once its image's last rows are read or the page drawing it is
+  released; the others join before the call returns.
 
 Then build PDFium for a target from
 [`gn/target/`](gn/target). Revert the patches with `git apply --reverse` before the next
