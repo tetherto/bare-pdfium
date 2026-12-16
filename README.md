@@ -598,7 +598,8 @@ doc.draw(0, [
 ```
 
 Coordinates are PDF points from the bottom-left corner of the page, and `y` for
-text is its baseline. A rectangle takes `fill`, `stroke` and `lineWidth`, and
+text is its baseline. A text item is one line: a tab or line break in it is drawn
+as a space, as in a watermark. A rectangle takes `fill`, `stroke` and `lineWidth`, and
 text and fills take `opacity`. A link is an invisible area that opens its `uri`;
 characters outside ASCII are percent-encoded, as a PDF link holds ASCII only. The built-in fonts are Helvetica, Times and
 Courier in regular, bold, italic (oblique) and bold italic. `loadEmojiFont`

@@ -848,6 +848,34 @@ test('draw adds a link that opens its URI', (t) => {
   t.ok(Math.abs(link.width - 100) < 0.01 && Math.abs(link.height - 14) < 0.01)
 })
 
+test('draw and watermark draw a tab or line break in text as a space', (t) => {
+  const textOf = (bytes) => {
+    const back = pdfium.open(bytes)
+    const text = back.extractText(0)
+    back.close()
+    return text
+  }
+  for (const font of TRUETYPE ? ['Helvetica', fs.readFileSync(TRUETYPE)] : ['Helvetica']) {
+    const doc = pdfium.create()
+    doc.addPage({ width: 400, height: 200 })
+    const f = doc.loadFont(font)
+    doc.draw(0, [
+      { type: 'text', text: 'tab\there', font: f, size: 20, x: 10, y: 150 },
+      { type: 'text', text: 'line\nbreak', font: f, size: 20, x: 10, y: 100 }
+    ])
+    const text = textOf(doc.save())
+    doc.close()
+    const name = typeof font === 'string' ? font : 'TrueType'
+    t.ok(text.includes('tab here'), `${name}: ${JSON.stringify(text)}`)
+    t.ok(text.includes('line break'), `${name}: ${JSON.stringify(text)}`)
+  }
+  const doc = pdfium.create()
+  doc.addPage({ width: 400, height: 200 })
+  const blank = doc.save()
+  doc.close()
+  t.is(textOf(pdfium.watermark(blank, 'DRAFT\tCOPY')).trim(), 'DRAFT COPY')
+})
+
 test('draw percent-encodes a link URI outside ASCII', (t) => {
   const doc = pdfium.create()
   doc.addPage()
