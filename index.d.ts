@@ -120,6 +120,8 @@ export interface ListItem {
   text: Inline
   items?: Array<Inline | ListItem>
   ordered?: boolean
+  /** the number of the first item of `items` when `ordered`, a whole number */
+  start?: number
 }
 
 export type Block =
