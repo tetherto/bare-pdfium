@@ -22,6 +22,7 @@ test('Markdown edge cases parse in linear time', (t) => {
     '|a|\n|' + ' '.repeat(64000) + '-|',
     'para' + ' '.repeat(64000) + 'end',
     '['.repeat(64000),
+    '[a ['.repeat(16000) + ']'.repeat(16000),
     '*'.repeat(64000),
     '- '.repeat(32000) + 'x'
   ]) {
