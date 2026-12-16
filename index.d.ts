@@ -307,6 +307,7 @@ export class Doc {
   loadFont(font: string | FontFile): number
   /** text drawn from here on draws its emoji with this font, after any loaded before it */
   loadEmojiFont(font: FontFile): void
+  /** width in points of the text as draw puts it on the page, after the same substitutions */
   measureText(text: string, font: number, size: number): number
   fontMetrics(font: number, size: number): { ascent: number; descent: number }
   draw(page: number, items: DrawItem[]): void

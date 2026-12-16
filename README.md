@@ -603,7 +603,9 @@ text and fills take `opacity`. A link is an invisible area that opens its `uri`;
 characters outside ASCII are percent-encoded, as a PDF link holds ASCII only. The built-in fonts are Helvetica, Times and
 Courier in regular, bold, italic (oblique) and bold italic. `loadEmojiFont`
 takes what `emojiFonts` does, and each call adds a font to try after the ones
-before it; `measureText` counts the emoji they draw. An emoji takes the
+before it; `measureText` counts the emoji they draw. `measureText` measures the
+text as `draw` puts it on the page, after the substitutions above, so `→` measures
+as `->`, and it throws for text `draw` would refuse. An emoji takes the
 `opacity` of its text, and its `color` only where the glyph has none of its
 own. `drawAsync` runs the drawing on the worker thread.
 
