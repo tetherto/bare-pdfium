@@ -33,7 +33,7 @@
   "scripts": {
     "format": "prettier --write . && lunte --fix",
     "lint": "prettier --check . && lunte",
-    "test": "brittle-bare --coverage test.js test/compose.js test/emoji.js test/fonts.js test/hardening.js test/markdown.js test/render.js"
+    "test": "brittle-bare --coverage test.js test/compose.js test/emoji.js test/fonts.js test/hardening.js test/markdown.js test/render.js test/sealed.js"
   },
   "repository": {
     "type": "git",
@@ -55,6 +55,7 @@
     "bare-fs": "^4.8.2",
     "bare-os": "^3.9.3",
     "bare-path": "^3.1.2",
+    "bare-subprocess": "^5.2.3",
     "brittle": "^3.4.0",
     "cmake-bare": "^1.9.0",
     "cmake-gn": "^1.0.1",

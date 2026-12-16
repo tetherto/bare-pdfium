@@ -3,7 +3,7 @@ const Doc = require('./lib/doc')
 const { invalid } = require('./lib/errors')
 const { options, bytes, password, passwordCandidates, describe } = require('./lib/args')
 
-let compose = null
+const compose = require('./lib/compose')
 
 function openWith(load, opts) {
   const candidates = passwordCandidates(password(options(opts).password))
@@ -118,7 +118,6 @@ exports.encrypt = function encrypt(pdf, secret, opts) {
 }
 
 function composeInto(content, opts) {
-  compose ??= require('./lib/compose')
   const doc = exports.create()
   try {
     compose(doc, content, opts)
