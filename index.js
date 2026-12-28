@@ -55,6 +55,10 @@ exports.render = function render(pdf, page, opts) {
   return edit(pdf, opts, (doc) => doc.render(page, opts))
 }
 
+exports.preview = function preview(pdf, page, opts) {
+  return edit(pdf, opts, (doc) => doc.preview(page, opts))
+}
+
 exports.textPages = function* textPages(pdf, opts) {
   const doc = exports.open(pdf, opts)
   try {
@@ -168,6 +172,10 @@ async function editAsync(pdf, opts, fn) {
   } finally {
     doc.close()
   }
+}
+
+exports.previewAsync = async function previewAsync(pdf, page, opts) {
+  return await editAsync(pdf, opts, (doc) => doc.previewAsync(page, opts))
 }
 
 exports.mergeAsync = async function mergeAsync(pdfs) {

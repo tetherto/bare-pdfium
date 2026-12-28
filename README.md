@@ -37,6 +37,9 @@ doc.pageFlags(0)
 // => { width, height, data }, RGBA on a white background
 doc.render(0, { scale: 2 })
 
+// => { width, height, format, data }, a PNG no wider than 320 px
+doc.preview(0, { width: 320 })
+
 // => [{ width, height, data, bounds: { x, y, width, height } }, ...], the page's embedded images
 doc.extractImages(0)
 
@@ -69,6 +72,16 @@ doc.close()
   (`{ x, y, width, height }` in points from the bottom-left corner of the page
   as displayed) renders only that region, at the same scale, so a viewer can
   draw a zoomed-in page as tiles instead of one bitmap past the `LIMIT`.
+- `preview(page, { width, height, format })` — the page scaled to fit a box of
+  pixels, for a thumbnail or a document preview. `width` and `height` are the
+  most the preview may measure, the page keeps its proportions, and with neither
+  given the box is 512 by 512; with one given the other side is free. `format`
+  is `'png'` (the default), where `data` is a PNG file ready to write or send, or
+  `'rgba'`, where `data` is the same row-major RGBA buffer `render` returns. The
+  result names its `format` next to `width`, `height` and `data`. A text page at
+  the default size is about 100 KB as a PNG and 724 KB as RGBA, and encoding the
+  PNG takes several times as long as the render itself, so ask for `'rgba'` when
+  the pixels go straight to a canvas or texture.
 - `imageBounds(page)` — where each of the page's embedded raster images sits, as
   `{ x, y, width, height }` in PDF points from the bottom-left corner, including
   images drawn by form XObjects. Nothing is decoded, so it is cheap enough to
@@ -193,9 +206,14 @@ for await (const { page, text } of doc.textPagesAsync()) {
 }
 ```
 
-- `renderAsync(page, opts)`, `extractTextAsync(page, opts)`,
-  `textPagesAsync(opts)` and `charBoxesAsync(page)` return the same results as
-  `render`, `extractText`, `textPages` and `charBoxes`.
+- `renderAsync(page, opts)`, `previewAsync(page, opts)`,
+  `extractTextAsync(page, opts)`, `textPagesAsync(opts)` and
+  `charBoxesAsync(page)` return the same results as `render`, `preview`,
+  `extractText`, `textPages` and `charBoxes`.
+- `previewAsync` renders on the worker thread and takes the same `signal` as
+  `renderAsync`. A PNG is encoded back on the event loop once the pixels arrive;
+  `format: 'rgba'` skips that. `pdfium.previewAsync(bytes, page, opts)` is the
+  one-shot form.
 - `renderAsync` takes a `signal` from an `AbortController` (for example
   [`bare-abort-controller`](https://github.com/holepunchto/bare-abort-controller)).
   Aborting rejects with `ABORTED`, the signal's `reason` as its `cause`: a render
@@ -247,28 +265,28 @@ try {
 Every other error carries an `err.code` too, so callers can branch without
 matching messages. Async calls reject with the same codes.
 
-| `err.code`         | meaning                                                                                                      |
-| ------------------ | ------------------------------------------------------------------------------------------------------------ |
-| `INVALID_ARGUMENT` | an option or argument has the wrong type or value (a `TypeError` or `RangeError`)                            |
-| `PAGE_RANGE`       | a page index past the end of the document                                                                    |
-| `PAGE`             | a page, or its text layer, could not be loaded                                                               |
-| `CLOSED`           | the document was closed, including before a queued async call ran                                            |
-| `LIMIT`            | `render` past 20000 px per side or 40 MP, or `extractImages` past 40 MP for one image or 160 MP for the page |
-| `ABORTED`          | `renderAsync` was cancelled through its `signal`                                                             |
-| `MEMORY`           | a bitmap could not be allocated                                                                              |
-| `UNSUPPORTED_TEXT` | text the font cannot draw: outside the built-in fonts, or missing from a TrueType                            |
-| `FONT`             | a font failed to load, or a draw item names one the document has not loaded                                  |
-| `IMAGE`            | image data is not a PNG or JPEG PDFium can embed                                                             |
-| `IMPORT`           | pages could not be copied between documents                                                                  |
-| `FORM`             | the document's form could not be loaded                                                                      |
-| `NO_FORM`          | the document has no form fields                                                                              |
-| `FIELD_NOT_FOUND`  | `fillFields` names a field the form does not have                                                            |
-| `FIELD_READ_ONLY`  | the field is read-only                                                                                       |
-| `FIELD_TYPE`       | the field is a button or signature, which cannot be filled                                                   |
-| `FIELD_REJECTED`   | the field did not take the value when read back                                                              |
-| `SAVE`             | PDFium could not write the document                                                                          |
-| `ENCRYPT`          | the saved PDF could not be encrypted                                                                         |
-| `EDIT`             | PDFium refused an edit (a page, text object or shape could not be created)                                   |
+| `err.code`         | meaning                                                                                                                   |
+| ------------------ | ------------------------------------------------------------------------------------------------------------------------- |
+| `INVALID_ARGUMENT` | an option or argument has the wrong type or value (a `TypeError` or `RangeError`)                                         |
+| `PAGE_RANGE`       | a page index past the end of the document                                                                                 |
+| `PAGE`             | a page, or its text layer, could not be loaded                                                                            |
+| `CLOSED`           | the document was closed, including before a queued async call ran                                                         |
+| `LIMIT`            | `render` or `preview` past 20000 px per side or 40 MP, or `extractImages` past 40 MP for one image or 160 MP for the page |
+| `ABORTED`          | `renderAsync` or `previewAsync` was cancelled through its `signal`                                                        |
+| `MEMORY`           | a bitmap could not be allocated                                                                                           |
+| `UNSUPPORTED_TEXT` | text the font cannot draw: outside the built-in fonts, or missing from a TrueType                                         |
+| `FONT`             | a font failed to load, or a draw item names one the document has not loaded                                               |
+| `IMAGE`            | image data is not a PNG or JPEG PDFium can embed                                                                          |
+| `IMPORT`           | pages could not be copied between documents                                                                               |
+| `FORM`             | the document's form could not be loaded                                                                                   |
+| `NO_FORM`          | the document has no form fields                                                                                           |
+| `FIELD_NOT_FOUND`  | `fillFields` names a field the form does not have                                                                         |
+| `FIELD_READ_ONLY`  | the field is read-only                                                                                                    |
+| `FIELD_TYPE`       | the field is a button or signature, which cannot be filled                                                                |
+| `FIELD_REJECTED`   | the field did not take the value when read back                                                                           |
+| `SAVE`             | PDFium could not write the document                                                                                       |
+| `ENCRYPT`          | the saved PDF could not be encrypted                                                                                      |
+| `EDIT`             | PDFium refused an edit (a page, text object or shape could not be created)                                                |
 
 ### Lifetime
 
@@ -288,6 +306,9 @@ pdfium.pageCount(bytes)
 
 // open, render one page, close
 pdfium.render(bytes, 0, { scale: 2 })
+
+// open, preview one page, close
+pdfium.preview(bytes, 0, { width: 320, format: 'rgba' })
 
 // open, stream every page's text, close when the iterator is done
 pdfium.textPages(bytes, { hyphens: 'join' })
