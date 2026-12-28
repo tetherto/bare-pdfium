@@ -46,6 +46,23 @@ export interface AsyncRenderOptions extends RenderOptions {
   }
 }
 
+export interface PreviewOptions {
+  width?: number
+  height?: number
+  format?: 'png' | 'rgba'
+}
+
+export interface AsyncPreviewOptions extends PreviewOptions {
+  signal?: AsyncRenderOptions['signal']
+}
+
+export interface Preview {
+  width: number
+  height: number
+  format: 'png' | 'rgba'
+  data: Uint8Array
+}
+
 export type LoadErrorCode = 'FILE' | 'FORMAT' | 'PASSWORD' | 'SECURITY' | 'PAGE' | 'UNKNOWN'
 
 export interface LoadError extends Error {
@@ -256,6 +273,8 @@ export class Doc {
   /** rasterize one page to RGBA; `scale` maps points to pixels (1 = 72 DPI) */
   render(page: number, opts?: RenderOptions): RasterImage
   renderAsync(page: number, opts?: AsyncRenderOptions): Promise<RasterImage>
+  preview(page: number, opts?: PreviewOptions): Preview
+  previewAsync(page: number, opts?: AsyncPreviewOptions): Promise<Preview>
   /** where each of the page's embedded raster images sits on the page, without decoding them */
   imageBounds(page: number): Bounds[]
   /** the page's embedded raster images, each rendered to RGBA, with where each sits on the page */
@@ -332,6 +351,13 @@ export function render(
   page: number,
   opts?: RenderOptions & OpenOptions
 ): RasterImage
+
+export function preview(pdf: Uint8Array, page: number, opts?: PreviewOptions & OpenOptions): Preview
+export function previewAsync(
+  pdf: Uint8Array,
+  page: number,
+  opts?: AsyncPreviewOptions & OpenOptions
+): Promise<Preview>
 
 /** One-shot: open, stream every page's text, close when the iterator is done. */
 export function textPages(

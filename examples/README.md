@@ -11,7 +11,7 @@ Each builds a small in-memory sample PDF (`sample-pdf.js`), so they run with no
 files and no setup.
 
 - **`quickstart.js`** — every method on a handle: `pageCount`, `pageSize`,
-  `pageFlags`, `render`, `extractImages`, `extractText`.
+  `pageFlags`, `render`, `preview`, `extractImages`, `extractText`.
 - **`stream-text.js`** — `textPages()` streaming: it walks the document one page
   at a time and stops once a character budget is reached, the pattern that keeps
   text extraction from a large PDF bounded in memory and prompt size.

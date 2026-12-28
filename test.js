@@ -2,6 +2,7 @@ const test = require('brittle')
 const fs = require('bare-fs')
 const os = require('bare-os')
 const crypto = require('bare-crypto')
+const png = require('bare-png')
 const addon = require('.')
 
 // Assemble a PDF from object bodies with a correct xref, so no binary fixture
@@ -493,6 +494,110 @@ test('renderAsync rejects with ABORTED when its signal aborts', async (t) => {
 
   await t.exception.all(doc.renderAsync(0, { signal: {} }), /AbortSignal/)
   doc.close()
+})
+
+function portraitDoc() {
+  const doc = addon.create()
+  doc.addPage({ width: 300, height: 600 })
+  doc.draw(0, [{ type: 'rect', x: 30, y: 60, width: 120, height: 240, fill: [200, 30, 30] }])
+  return doc
+}
+
+test('preview fits the page inside a box of pixels', (t) => {
+  const doc = portraitDoc()
+  const sizeOf = (opts) => {
+    const { width, height } = doc.preview(0, opts)
+    return [width, height]
+  }
+  t.alike(sizeOf(), [256, 512], 'defaults to a 512 px box')
+  t.alike(sizeOf({ width: 150 }), [150, 300], 'width alone leaves the height free')
+  t.alike(sizeOf({ height: 150 }), [75, 150], 'height alone leaves the width free')
+  t.alike(sizeOf({ width: 150, height: 150 }), [75, 150], 'both keep the proportions')
+  t.alike(sizeOf({ width: 150.9 }), [150, 300], 'a fractional side rounds down')
+  t.alike(sizeOf({ width: 900 }), [900, 1800], 'a box larger than the page scales up')
+  doc.close()
+})
+
+test('preview returns a PNG by default and RGBA on request', (t) => {
+  const doc = portraitDoc()
+  const rendered = doc.render(0, { scale: 0.5 })
+
+  const raw = doc.preview(0, { width: 150, format: 'rgba' })
+  t.is(raw.format, 'rgba')
+  t.alike([raw.width, raw.height], [rendered.width, rendered.height])
+  t.ok(Buffer.compare(raw.data, rendered.data) === 0, 'the same pixels as a render at that scale')
+
+  const encoded = doc.preview(0, { width: 150 })
+  t.is(encoded.format, 'png')
+  t.alike([...encoded.data.subarray(0, 8)], [137, 80, 78, 71, 13, 10, 26, 10], 'PNG signature')
+  t.ok(encoded.data.length < raw.data.length, 'smaller than the raw pixels')
+  const decoded = png.decode(encoded.data)
+  t.alike([decoded.width, decoded.height], [raw.width, raw.height])
+  t.ok(Buffer.compare(decoded.data, raw.data) === 0, 'decodes to the RGBA preview')
+
+  t.alike(doc.preview(0, { width: 150, format: 'png' }), encoded, 'png can be named too')
+  doc.close()
+})
+
+test('preview validates its options', (t) => {
+  const doc = portraitDoc()
+  t.is(
+    codeOf(() => doc.preview(1)),
+    'PAGE_RANGE'
+  )
+  t.exception.all(() => doc.preview(0, { format: 'jpeg' }), /format must be 'png' or 'rgba'/)
+  t.exception.all(() => doc.preview(0, { width: 0 }), /width must be between 1 and 20000/)
+  t.exception.all(() => doc.preview(0, { height: 20001 }), /height must be between 1 and 20000/)
+  t.exception.all(() => doc.preview(0, { width: '150' }), /width must be a finite number/)
+  t.exception.all(() => doc.preview(0, 150), /options must be an object/)
+  t.is(
+    codeOf(() => doc.preview(0, { width: 20000 })),
+    'LIMIT'
+  )
+  doc.close()
+  t.is(
+    codeOf(() => doc.preview(0)),
+    'CLOSED'
+  )
+})
+
+test('previewAsync matches preview', async (t) => {
+  const { AbortController } = require('bare-abort-controller')
+  const doc = portraitDoc()
+  for (const format of ['png', 'rgba']) {
+    const expected = doc.preview(0, { width: 150, format })
+    const actual = await doc.previewAsync(0, { width: 150, format })
+    t.alike(actual, expected, format)
+  }
+
+  const early = new AbortController()
+  early.abort()
+  const err = await doc.previewAsync(0, { signal: early.signal }).catch((e) => e)
+  t.is(err.code, 'ABORTED', 'takes a signal')
+  await t.exception.all(doc.previewAsync(0, { format: 'jpeg' }), /format must be/)
+  await t.exception.all(doc.previewAsync(1))
+
+  doc.rotateAsync(90)
+  const turned = await doc.previewAsync(0, { format: 'rgba' })
+  t.alike([turned.width, turned.height], [512, 256], 'sized when its turn in the queue comes')
+  doc.close()
+})
+
+test('one-shot preview opens, previews and closes', async (t) => {
+  const doc = portraitDoc()
+  const pdf = doc.save()
+  const expected = doc.preview(0, { height: 100 })
+  doc.close()
+
+  t.alike(addon.preview(pdf, 0, { height: 100 }), expected)
+  t.alike(await addon.previewAsync(pdf, 0, { height: 100 }), expected)
+
+  const locked = addon.encrypt(pdf, 'pw')
+  t.alike(addon.preview(locked, 0, { height: 100, password: 'pw' }), expected)
+  t.is(
+    codeOf(() => addon.preview(locked, 0, { password: 'no' })),
+    'PASSWORD'
+  )
 })
 
 test('async calls reject on an out-of-range page', async (t) => {

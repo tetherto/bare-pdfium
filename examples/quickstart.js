@@ -19,6 +19,13 @@ try {
     `${raster.data.length} RGBA bytes`
   )
 
+  const preview = doc.preview(0, { width: 320 })
+  console.log(
+    'preview(0, width 320):',
+    `${preview.width}x${preview.height}`,
+    `${preview.data.length} ${preview.format} bytes`
+  )
+
   console.log('extractImages(0):', doc.extractImages(0).length, 'image(s)')
   console.log('extractText(0):', JSON.stringify(doc.extractText(0)))
 } finally {
