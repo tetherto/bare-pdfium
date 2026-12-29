@@ -679,7 +679,10 @@ font find any character the font's own character map draws. `harfbuzz-atexit`
 lets HarfBuzz, which cuts embedded fonts to their glyphs and shapes emoji, free
 its lazily made globals at exit. `page-resource-check` stops the
 `lazy-shared-object-scan` check from aborting on a page tree entry that is not
-a page.
+a page. `jpeg-source-copy` has the JPEG decoder correct a broken header or
+trailer in its own copy of the image, never in the bytes it was given, which
+`stream-in-place` makes the document's, and refuse to decode again an image
+whose rows no longer fit the buffer made for them.
 
 Five patches add entry points the binding calls: `page-insert` adds
 `FPDFPage_Insert`, which adds a page without loading it,
