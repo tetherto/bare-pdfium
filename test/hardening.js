@@ -405,6 +405,49 @@ test('rendering a JPEG leaves the document it came from as it was', (t) => {
   t.ok(saved.includes(Buffer.from(stream, 'latin1')))
 })
 
+test('inline JPEGs draw, and so does the operator that ends the page', (t) => {
+  const jpeg = fs.readFileSync(path.join(__dirname, 'fixtures', 'compose', 'photo.jpg'))
+  const commented = (length) => {
+    const comment = Buffer.alloc(length + 4, 0x20)
+    comment.writeUInt16BE(0xfffe, 0)
+    comment.writeUInt16BE(length + 2, 2)
+    return Buffer.concat([jpeg.subarray(0, 2), comment, jpeg.subarray(2)]).toString('latin1')
+  }
+  const inline = (data, x) =>
+    `q 64 0 0 48 ${x} 100 cm BI /W 32 /H 24 /CS /RGB /BPC 8 /F /DCT ID ${data}\nEI Q\n`
+  const content =
+    inline(commented(3000), 0) +
+    inline(jpeg.toString('latin1'), 64) +
+    inline(commented(500), 128) +
+    '0 0 1 rg 50 20 50 50 re f'
+  const pdf = buildPdf([
+    '<< /Type /Catalog /Pages 2 0 R >>',
+    '<< /Type /Pages /Kids [3 0 R] /Count 1 >>',
+    '<< /Type /Page /Parent 2 0 R /MediaBox [0 0 200 200] /Contents 4 0 R >>',
+    `<< /Length ${content.length} >>\nstream\n${content}\nendstream`
+  ])
+
+  const doc = pdfium.open(pdf)
+  const rendered = doc.render(0)
+  const saved = pdfium.render(doc.save(), 0)
+  doc.close()
+
+  for (const { data, width } of [rendered, saved]) {
+    const block = (x, y, w, h) => {
+      const rows = []
+      for (let row = y; row < y + h; row++) {
+        rows.push(data.subarray((row * width + x) * 4, (row * width + x + w) * 4))
+      }
+      return Buffer.concat(rows)
+    }
+    const first = block(0, 52, 64, 48)
+    t.absent(first.equals(Buffer.alloc(first.length, 0xff)))
+    t.ok(block(64, 52, 64, 48).equals(first))
+    t.ok(block(128, 52, 64, 48).equals(first))
+    t.alike([...block(75, 155, 1, 1)], [0, 0, 255, 255])
+  }
+})
+
 test('rotate and watermark touch a repeated page once', (t) => {
   const pdf = fixture('same_page_twice.pdf')
   const start = Date.now()
