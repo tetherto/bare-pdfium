@@ -102,6 +102,25 @@ test('measureText scales with the font size', (t) => {
   doc.close()
 })
 
+test('measureText measures the text draw puts on the page', (t) => {
+  const doc = pdfium.create()
+  const font = doc.loadFont('Helvetica')
+  const same = (drawn, written) =>
+    t.is(doc.measureText(written, font, 20), doc.measureText(drawn, font, 20), written)
+  same('a -> b', 'a → b')
+  same('x >= y', 'x ≥ y')
+  same('Lodz', 'Łódź')
+  same('ok', 'ok\u200b')
+  let code = null
+  try {
+    doc.measureText('日本', font, 20)
+  } catch (err) {
+    code = err.code
+  }
+  t.is(code, 'UNSUPPORTED_TEXT', 'text draw refuses is refused')
+  doc.close()
+})
+
 test('draw places PNG and JPEG images', (t) => {
   const doc = pdfium.create()
   doc.addPage({ width: 300, height: 300 })
