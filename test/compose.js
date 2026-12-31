@@ -900,6 +900,24 @@ test('compose links bare and angle-bracket URLs without their trailing punctuati
   t.ok(texts(pdf)[0].includes('https://bare.example/path_(x)).'))
 })
 
+test('compose links Markdown link text that holds brackets', (t) => {
+  const pdf = pdfium.compose(
+    'See [RFC [9110]](https://www.rfc-editor.org/rfc/rfc9110) and [a [b] c](https://x.example).'
+  )
+  t.is(texts(pdf)[0].trim(), 'See RFC [9110] and a [b] c.')
+  t.alike(
+    linksOf(pdf).map((link) => link.uri),
+    ['https://www.rfc-editor.org/rfc/rfc9110', 'https://x.example']
+  )
+  const doc = pdfium.open(pdf)
+  const [found] = doc.findText(0, 'RFC [9110]')
+  t.ok(
+    found.rects.every((rect) => around(linksOf(pdf)[0], rect)),
+    'the link covers its text'
+  )
+  doc.close()
+})
+
 test('compose links only web and mail addresses', (t) => {
   const pdf = pdfium.compose(
     [
