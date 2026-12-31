@@ -103,3 +103,21 @@ test('wide list labels stay inside the left margin', (t) => {
   }
   t.ok(left >= 56, `ink starts at ${left}px`)
 })
+
+test('a code span closes at a run of as many backticks as opened it', (t) => {
+  const textOf = (md) => [...pdfium.textPages(pdfium.compose(md))][0].text.trim()
+  t.is(textOf('Use `` `code` `` for code'), 'Use `code` for code')
+  t.is(textOf('``a ` b``'), 'a ` b')
+  t.is(textOf('`one` and `` two ``'), 'one and two')
+  t.is(textOf('a `` b ` c'), 'a `` b ` c', 'a run with no match is text')
+})
+
+test('backtick runs parse in linear time', (t) => {
+  const start = Date.now()
+  let runs = ''
+  for (let n = 1; runs.length < 64000; n++) runs += '`'.repeat(n) + 'a'
+  for (const md of [runs, '`'.repeat(64000), '`a'.repeat(32000), '``a`'.repeat(16000)]) {
+    pdfium.compose(md)
+  }
+  t.ok(Date.now() - start < 5000, `${Date.now() - start} ms`)
+})
