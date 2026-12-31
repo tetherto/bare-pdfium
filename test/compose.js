@@ -634,6 +634,32 @@ test('compose accepts runs and nested list items as blocks', (t) => {
   t.ok(text.includes('2. two') && text.includes('two b'))
 })
 
+test('compose numbers a list from a whole-number start', (t) => {
+  const [text] = texts(
+    pdfium.compose([
+      {
+        type: 'list',
+        ordered: true,
+        start: 3,
+        items: ['three', { text: 'four', ordered: true, start: 7, items: ['seven', 'eight'] }]
+      }
+    ])
+  )
+  t.ok(text.includes('3. three') && text.includes('4. four'), text)
+  t.ok(text.includes('7. seven') && text.includes('8. eight'), text)
+  for (const start of [1.5, 0.1, NaN, '2']) {
+    t.exception.all(
+      () => pdfium.compose([{ type: 'list', ordered: true, start, items: ['a'] }]),
+      /list start must be an integer/,
+      String(start)
+    )
+  }
+  t.exception.all(
+    () => pdfium.compose([{ type: 'list', ordered: true, start: -1, items: ['a'] }]),
+    /between 0 and/
+  )
+})
+
 test('compose draws text in the built-in fonts only when they can', (t) => {
   t.ok(texts(pdfium.compose('Café “quoted” — €5'))[0].includes('Café “quoted” — €5'))
   t.exception.all(() => pdfium.compose('Tokyo 東京'), /U\+6771.*TrueType font/)
