@@ -1,0 +1,119 @@
+diff --git a/core/fpdfapi/page/cpdf_streamparser.cpp b/core/fpdfapi/page/cpdf_streamparser.cpp
+index 4f8f6cc..60ab2f1 100644
+--- a/core/fpdfapi/page/cpdf_streamparser.cpp
++++ b/core/fpdfapi/page/cpdf_streamparser.cpp
+@@ -219,8 +219,10 @@ RetainPtr<CPDF_Stream> CPDF_StreamParser::ReadInlineStream(
+     actual_stream_size = original_size;
+     pos_ += original_size;
+   } else {
++    pdfium::span<const uint8_t> encoded_span =
++        decoder == "DCTDecode" ? WithJpegTrailer(stream_span) : stream_span;
+     actual_stream_size =
+-        DecodeInlineStream(stream_span, width, height, decoder,
++        DecodeInlineStream(encoded_span, width, height, decoder,
+                            std::move(param_dict), original_size);
+     if (!pdfium::IsValueInRangeForNumericType<int>(actual_stream_size)) {
+       return nullptr;
+@@ -251,6 +253,20 @@ RetainPtr<CPDF_Stream> CPDF_StreamParser::ReadInlineStream(
+   return pdfium::MakeRetain<CPDF_Stream>(std::move(data), std::move(dict));
+ }
+ 
++pdfium::span<const uint8_t> CPDF_StreamParser::WithJpegTrailer(
++    pdfium::span<const uint8_t> rest) {
++  if (rest.size() < 2) {
++    return rest;
++  }
++  if (rest_with_jpeg_trailer_.size() < rest.size()) {
++    rest_with_jpeg_trailer_ = DataVector<uint8_t>(rest.begin(), rest.end());
++    auto trailer = pdfium::span(rest_with_jpeg_trailer_).last<2u>();
++    trailer[0] = 0xff;
++    trailer[1] = 0xd9;
++  }
++  return pdfium::span(rest_with_jpeg_trailer_).last(rest.size());
++}
++
+ CPDF_StreamParser::ElementType CPDF_StreamParser::ParseNextElement() {
+   last_obj_.Reset();
+   word_size_ = 0;
+diff --git a/core/fpdfapi/page/cpdf_streamparser.h b/core/fpdfapi/page/cpdf_streamparser.h
+index 95b3992..b097129 100644
+--- a/core/fpdfapi/page/cpdf_streamparser.h
++++ b/core/fpdfapi/page/cpdf_streamparser.h
+@@ -58,12 +58,15 @@ class CPDF_StreamParser {
+   ByteString ReadString();
+   DataVector<uint8_t> ReadHexString();
+   bool PositionIsInBounds() const;
++  pdfium::span<const uint8_t> WithJpegTrailer(
++      pdfium::span<const uint8_t> rest);
+ 
+   uint32_t pos_ = 0;        // Current byte position within |buf_|.
+   uint32_t word_size_ = 0;  // Current byte position within |word_buffer_|.
+   WeakPtr<ByteStringPool> pool_;
+   RetainPtr<CPDF_Object> last_obj_;
+   pdfium::raw_span<const uint8_t> buf_;
++  DataVector<uint8_t> rest_with_jpeg_trailer_;
+   // Include space for NUL.
+   std::array<uint8_t, kMaxWordLength + 1> word_buffer_ = {};
+ };
+diff --git a/core/fxcodec/jpeg/libjpeg_scanline_decoder.cpp b/core/fxcodec/jpeg/libjpeg_scanline_decoder.cpp
+index 0ecd1ff..3e46a85 100644
+--- a/core/fxcodec/jpeg/libjpeg_scanline_decoder.cpp
++++ b/core/fxcodec/jpeg/libjpeg_scanline_decoder.cpp
+@@ -231,6 +231,12 @@ bool LibjpegScanlineDecoder::Rewind() {
+     jpeg_common_destroy_decompress(&common_);
+     return false;
+   }
++  const size_t row_size = static_cast<size_t>(common_.cinfo.output_width) *
++                          common_.cinfo.output_components;
++  if (row_size > scanline_buf_.size()) {
++    jpeg_common_destroy_decompress(&common_);
++    return false;
++  }
+   // `CalcPitch()` sized the scanline buffer for `output_width_` columns,
+   // so libjpeg must not produce more than that per scanline.
+   CHECK_LE(static_cast<int>(common_.cinfo.output_width), output_width_);
+@@ -315,15 +321,21 @@ void LibjpegScanlineDecoder::PatchUpKnownBadHeaderWithInvalidHeight(
+ }
+ 
+ void LibjpegScanlineDecoder::PatchUpTrailer() {
++  const auto trailer = src_span_.last<2u>();
++  if (trailer[0] == 0xff && trailer[1] == 0xd9) {
++    return;
++  }
+   auto pData = GetWritableSrcData();
+   pData[src_span_.size() - 2] = 0xff;
+   pData[src_span_.size() - 1] = 0xd9;
+ }
+ 
+ pdfium::span<uint8_t> LibjpegScanlineDecoder::GetWritableSrcData() {
+-  // SAFETY: const_cast<> doesn't change size.
+-  return UNSAFE_BUFFERS(
+-      pdfium::span(const_cast<uint8_t*>(src_span_.data()), src_span_.size()));
++  if (patched_src_.empty()) {
++    patched_src_ = DataVector<uint8_t>(src_span_.begin(), src_span_.end());
++    src_span_ = patched_src_;
++  }
++  return patched_src_;
+ }
+ 
+ // static
+diff --git a/core/fxcodec/jpeg/libjpeg_scanline_decoder.h b/core/fxcodec/jpeg/libjpeg_scanline_decoder.h
+index 1e41784..22090b6 100644
+--- a/core/fxcodec/jpeg/libjpeg_scanline_decoder.h
++++ b/core/fxcodec/jpeg/libjpeg_scanline_decoder.h
+@@ -54,7 +54,6 @@ class LibjpegScanlineDecoder final : public ScanlineDecoder {
+   bool HasKnownBadHeaderWithInvalidHeight(size_t dimension_offset) const;
+   bool IsSofSegment(size_t marker_offset) const;
+   void PatchUpKnownBadHeaderWithInvalidHeight(size_t dimension_offset);
+-  // Patch up the JPEG trailer, even if it is correct.
+   void PatchUpTrailer();
+   pdfium::span<uint8_t> GetWritableSrcData();
+ 
+@@ -64,6 +63,7 @@ class LibjpegScanlineDecoder final : public ScanlineDecoder {
+   static constexpr size_t kSofMarkerByteOffset = 5;
+ 
+   JpegCommon common_ = {};
++  DataVector<uint8_t> patched_src_;
+   pdfium::raw_span<const uint8_t> src_span_;
+   DataVector<uint8_t> scanline_buf_;
+   bool decompress_created_ = false;

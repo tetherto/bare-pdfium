@@ -1,0 +1,15 @@
+diff --git a/core/fpdfapi/edit/cpdf_pagecontentgenerator.cpp b/core/fpdfapi/edit/cpdf_pagecontentgenerator.cpp
+index 6fda89b..97efdfd 100644
+--- a/core/fpdfapi/edit/cpdf_pagecontentgenerator.cpp
++++ b/core/fpdfapi/edit/cpdf_pagecontentgenerator.cpp
+@@ -256,6 +256,10 @@ bool IsPageResourceShared(CPDF_Document* doc,
+       }
+     }
+ 
++    if (!CPDF_Page::IsValidPageDictLoose(current_page_dict)) {
++      continue;
++    }
++
+     // Similar check as above, for the current page's resource dictionary.
+     auto page =
+         pdfium::MakeRetain<CPDF_Page>(doc, std::move(current_page_dict));

@@ -3,3 +3,4 @@ build/
 prebuilds/
 package-lock.json
 coverage/
+bench/fixtures/

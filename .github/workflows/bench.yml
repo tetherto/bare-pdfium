@@ -1,0 +1,74 @@
+name: Benchmark
+on:
+  workflow_dispatch:
+    inputs:
+      baseline:
+        description: The published bare-pdfium version to compare against
+        default: latest
+      runs:
+        description: How many times to run each build
+        default: '3'
+      rounds:
+        description: Rounds per operation in each run
+        default: '7'
+      filter:
+        description: Regular expression choosing the operations to time
+        default: .
+  pull_request:
+    paths:
+      - .github/workflows/bench.yml
+permissions:
+  contents: read
+env:
+  DEPOT_TOOLS_WIN_TOOLCHAIN: 0
+jobs:
+  bench:
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - os: ubuntu-latest
+            platform: linux
+            arch: x64
+          - os: macos-latest
+            platform: darwin
+            arch: arm64
+          - os: windows-latest
+            platform: win32
+            arch: x64
+    runs-on: ${{ matrix.os }}
+    name: Benchmark / ${{ matrix.platform }}
+    steps:
+      - uses: holepunchto/actions/bare-base@v1
+      - uses: ./.github/actions/pdfium
+        id: pdfium
+        with:
+          platform: ${{ matrix.platform }}
+          arch: ${{ matrix.arch }}
+      - uses: holepunchto/actions/compile-prebuilds@v1
+        with:
+          platform: ${{ matrix.platform }}
+          arch: ${{ matrix.arch }}
+          flags: ${{ steps.pdfium.outputs.flags }}
+      - name: Install the baseline
+        shell: bash
+        run: npm install --prefix "$RUNNER_TEMP/baseline" "bare-pdfium@$BASELINE"
+        env:
+          BASELINE: ${{ inputs.baseline || 'latest' }}
+      - name: Time both builds
+        shell: bash
+        run: |
+          base="$RUNNER_TEMP/baseline/node_modules/bare-pdfium"
+          out="$RUNNER_TEMP/bench"
+          mkdir -p "$out"
+          for run in $(seq 1 "$RUNS"); do
+            bare bench/ops.js --lib "$base" --rounds "$ROUNDS" --filter "$FILTER" --out "$out/base-$run.json"
+            bare bench/ops.js --rounds "$ROUNDS" --filter "$FILTER" --out "$out/new-$run.json"
+          done
+          version=$(node -p "require(process.argv[1]).version" "$base/package.json")
+          bare bench/compare.js "$out" --label "$TARGET against bare-pdfium $version" >> "$GITHUB_STEP_SUMMARY"
+        env:
+          RUNS: ${{ inputs.runs || '3' }}
+          ROUNDS: ${{ inputs.rounds || '7' }}
+          FILTER: ${{ inputs.filter || '.' }}
+          TARGET: ${{ matrix.platform }}-${{ matrix.arch }}

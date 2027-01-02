@@ -1,0 +1,124 @@
+diff --git a/core/fxcodec/flate/flatemodule.cpp b/core/fxcodec/flate/flatemodule.cpp
+index 8ceb2dd..044e18d 100644
+--- a/core/fxcodec/flate/flatemodule.cpp
++++ b/core/fxcodec/flate/flatemodule.cpp
+@@ -573,9 +573,22 @@ class FlateScanlineDecoder : public ScanlineDecoder {
+   uint32_t GetSrcOffset() override;
+ 
+  protected:
++  void SetRowsToRead(size_t row_size);
++  void ReadRow(pdfium::span<uint8_t> dest_span);
++
+   std::unique_ptr<z_stream, FlateDeleter> flate_;
+   const pdfium::raw_span<const uint8_t> src_buf_;
+   FixedSizeDataVector<uint8_t> scanline_;
++
++ private:
++  static constexpr size_t kRowBufferSize = 65536;
++
++  size_t row_size_ = 0;
++  uint64_t rows_total_ = 0;
++  uint64_t rows_unread_ = 0;
++  DataVector<uint8_t> row_buffer_;
++  size_t row_buffer_pos_ = 0;
++  size_t row_buffer_end_ = 0;
+ };
+ 
+ FlateScanlineDecoder::FlateScanlineDecoder(pdfium::span<const uint8_t> src_span,
+@@ -591,7 +604,9 @@ FlateScanlineDecoder::FlateScanlineDecoder(pdfium::span<const uint8_t> src_span,
+                       bpc,
+                       fxge::CalculatePitch8OrDie(bpc, nComps, width)),
+       src_buf_(src_span),
+-      scanline_(FixedSizeDataVector<uint8_t>::Zeroed(pitch_)) {}
++      scanline_(FixedSizeDataVector<uint8_t>::Zeroed(pitch_)) {
++  SetRowsToRead(pitch_);
++}
+ 
+ FlateScanlineDecoder::~FlateScanlineDecoder() {
+   // Span in superclass can't outlive our buffer.
+@@ -605,11 +620,55 @@ bool FlateScanlineDecoder::Rewind() {
+   }
+ 
+   FlateInput(flate_.get(), src_buf_);
++  rows_unread_ = rows_total_;
++  row_buffer_pos_ = 0;
++  row_buffer_end_ = 0;
+   return true;
+ }
+ 
++void FlateScanlineDecoder::SetRowsToRead(size_t row_size) {
++  row_size_ = row_size;
++  rows_total_ = row_size > 0 && output_height_ > 0
++                    ? static_cast<uint64_t>(output_height_)
++                    : 0;
++  rows_unread_ = rows_total_;
++  row_buffer_pos_ = 0;
++  row_buffer_end_ = 0;
++}
++
++void FlateScanlineDecoder::ReadRow(pdfium::span<uint8_t> dest_span) {
++  if (row_buffer_pos_ == row_buffer_end_ && row_size_ > 0 &&
++      dest_span.size() == row_size_) {
++    const uint64_t rows = std::min<uint64_t>(rows_unread_,
++                                             kRowBufferSize / row_size_);
++    if (rows > 1) {
++      const size_t size = static_cast<size_t>(rows) * row_size_;
++      if (row_buffer_.size() < size) {
++        row_buffer_.resize(size);
++      }
++      FlateOutput(flate_.get(), pdfium::span(row_buffer_).first(size));
++      rows_unread_ -= rows;
++      row_buffer_pos_ = 0;
++      row_buffer_end_ = size;
++    }
++  }
++  if (row_buffer_end_ - row_buffer_pos_ >= dest_span.size() &&
++      row_buffer_pos_ != row_buffer_end_) {
++    fxcrt::Copy(
++        pdfium::span(row_buffer_).subspan(row_buffer_pos_, dest_span.size()),
++        dest_span);
++    row_buffer_pos_ += dest_span.size();
++    return;
++  }
++  CHECK_EQ(row_buffer_pos_, row_buffer_end_);
++  if (rows_unread_ > 0) {
++    --rows_unread_;
++  }
++  FlateOutput(flate_.get(), dest_span);
++}
++
+ pdfium::span<uint8_t> FlateScanlineDecoder::GetNextLine() {
+-  FlateOutput(flate_.get(), scanline_);
++  ReadRow(scanline_);
+   return scanline_;
+ }
+ 
+@@ -676,6 +735,11 @@ FlatePredictorScanlineDecoder::FlatePredictorScanlineDecoder(
+   last_line_ = FixedSizeDataVector<uint8_t>::Zeroed(predict_pitch_);
+   predict_buffer_ = FixedSizeDataVector<uint8_t>::Zeroed(predict_pitch_);
+   predict_raw_ = FixedSizeDataVector<uint8_t>::Zeroed(predict_pitch_ + 1);
++  if (pitch_ != predict_pitch_) {
++    SetRowsToRead(0);
++  } else if (predictor_ == PredictorType::kPng) {
++    SetRowsToRead(predict_raw_.size());
++  }
+ }
+ 
+ FlatePredictorScanlineDecoder::~FlatePredictorScanlineDecoder() {
+@@ -707,14 +771,14 @@ void FlatePredictorScanlineDecoder::GetNextLineWithPredictedPitch() {
+       const uint32_t row_size =
+           fxge::CalculatePitch8OrDie(bits_per_component_, colors_, columns_);
+       const uint32_t bytes_per_pixel = (bits_per_component_ * colors_ + 7) / 8;
+-      FlateOutput(flate_.get(), predict_raw_);
++      ReadRow(predict_raw_);
+       PNG_PredictLine(scanline_, predict_raw_, last_line_, row_size,
+                       bytes_per_pixel);
+       fxcrt::Copy(scanline_.first(predict_pitch_), last_line_.span());
+       break;
+     }
+     case PredictorType::kFlate: {
+-      FlateOutput(flate_.get(), scanline_);
++      ReadRow(scanline_);
+       TIFF_PredictLine(scanline_.first(predict_pitch_), bpc_, comps_,
+                        output_width_);
+       break;

@@ -1,0 +1,58 @@
+diff --git a/core/fpdfapi/edit/cpdf_pagecontentgenerator.cpp b/core/fpdfapi/edit/cpdf_pagecontentgenerator.cpp
+index 6fda89b..a62fdbb 100644
+--- a/core/fpdfapi/edit/cpdf_pagecontentgenerator.cpp
++++ b/core/fpdfapi/edit/cpdf_pagecontentgenerator.cpp
+@@ -523,13 +523,27 @@ ByteString CPDF_PageContentGenerator::RealizeResource(
+ 
+   RetainPtr<CPDF_Dictionary> resource_dict =
+       obj_holder_->GetMutableResources()->GetOrCreateDictFor(type);
++  // An XObject drawn many times on a page is one resource, and the search for
++  // a free name resumes where the last one ended, so neither grows with the
++  // square of the objects drawn.
++  const bool is_xobject = type == "XObject" && pResource->GetObjNum() != 0;
++  if (is_xobject) {
++    auto known = xobject_names_.find(pResource->GetObjNum());
++    if (known != xobject_names_.end()) {
++      RetainPtr<const CPDF_Object> named =
++          resource_dict->GetDirectObjectFor(known->second.AsStringView());
++      if (named && named->GetObjNum() == pResource->GetObjNum()) {
++        return known->second;
++      }
++    }
++  }
+   const auto& all_removed_resources_map =
+       obj_holder_->all_removed_resources_map();
+   auto it = all_removed_resources_map.find(type);
+   const CPDF_PageObjectHolder::RemovedResourceMap* removed_resource_map =
+       it != all_removed_resources_map.end() ? &it->second : nullptr;
+   ByteString name;
+-  int idnum = 1;
++  int idnum = is_xobject ? next_xobject_id_ : 1;
+   while (true) {
+     name = ByteString::Format("FX%c%d", type[0], idnum);
+     // Avoid name collisions with existing `resource_dict` entries.
+@@ -547,6 +561,10 @@ ByteString CPDF_PageContentGenerator::RealizeResource(
+ 
+     resource_dict->SetNewFor<CPDF_Reference>(name, document_,
+                                              pResource->GetObjNum());
++    if (is_xobject) {
++      next_xobject_id_ = idnum + 1;
++      xobject_names_[pResource->GetObjNum()] = name;
++    }
+     return name;
+   }
+ }
+diff --git a/core/fpdfapi/edit/cpdf_pagecontentgenerator.h b/core/fpdfapi/edit/cpdf_pagecontentgenerator.h
+index b37d06b..ad02cd6 100644
+--- a/core/fpdfapi/edit/cpdf_pagecontentgenerator.h
++++ b/core/fpdfapi/edit/cpdf_pagecontentgenerator.h
+@@ -77,6 +77,9 @@ class CPDF_PageContentGenerator {
+   UnownedPtr<CPDF_Document> const document_;
+   std::vector<UnownedPtr<CPDF_PageObject>> page_objects_;
+   ByteString default_graphics_name_;
++  // The resource name each XObject was given, and the next number to try.
++  mutable std::map<uint32_t, ByteString> xobject_names_;
++  mutable int next_xobject_id_ = 1;
+ };
+ 
+ #endif  // CORE_FPDFAPI_EDIT_CPDF_PAGECONTENTGENERATOR_H_

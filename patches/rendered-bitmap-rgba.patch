@@ -1,0 +1,67 @@
+diff --git a/fpdfsdk/fpdf_editimg.cpp b/fpdfsdk/fpdf_editimg.cpp
+index 1eea6d4..a5bbb0a 100644
+--- a/fpdfsdk/fpdf_editimg.cpp
++++ b/fpdfsdk/fpdf_editimg.cpp
+@@ -298,10 +298,10 @@ FPDFImageObj_GetBitmap(FPDF_PAGEOBJECT image_object) {
+   return FPDFBitmapFromCFXDIBitmap(pBitmap.Leak());
+ }
+ 
+-FPDF_EXPORT FPDF_BITMAP FPDF_CALLCONV
+-FPDFImageObj_GetRenderedBitmap(FPDF_DOCUMENT document,
+-                               FPDF_PAGE page,
+-                               FPDF_PAGEOBJECT image_object) {
++static FPDF_BITMAP RenderImageObject(FPDF_DOCUMENT document,
++                                     FPDF_PAGE page,
++                                     FPDF_PAGEOBJECT image_object,
++                                     bool rgb_byte_order) {
+   CPDF_Document* doc = CPDFDocumentFromFPDFDocument(document);
+   if (!doc) {
+     return nullptr;
+@@ -334,7 +334,7 @@ FPDFImageObj_GetRenderedBitmap(FPDF_DOCUMENT document,
+   CPDF_RenderContext context(doc, std::move(page_resources),
+                              /*pPageCache=*/nullptr);
+   std::unique_ptr<CFX_RenderDevice> device =
+-      CFX_RenderDevice::CreateForBitmap(result_bitmap);
++      CFX_RenderDevice::CreateForBitmap(result_bitmap, rgb_byte_order);
+   if (!device) {
+     return nullptr;
+   }
+@@ -378,6 +378,22 @@ FPDFImageObj_GetRenderedBitmap(FPDF_DOCUMENT document,
+   return FPDFBitmapFromCFXDIBitmap(result_bitmap.Leak());
+ }
+ 
++FPDF_EXPORT FPDF_BITMAP FPDF_CALLCONV
++FPDFImageObj_GetRenderedBitmap(FPDF_DOCUMENT document,
++                               FPDF_PAGE page,
++                               FPDF_PAGEOBJECT image_object) {
++  return RenderImageObject(document, page, image_object,
++                           false);
++}
++
++FPDF_EXPORT FPDF_BITMAP FPDF_CALLCONV
++FPDFImageObj_GetRenderedBitmapRGBA(FPDF_DOCUMENT document,
++                                   FPDF_PAGE page,
++                                   FPDF_PAGEOBJECT image_object) {
++  return RenderImageObject(document, page, image_object,
++                           true);
++}
++
+ FPDF_EXPORT unsigned long FPDF_CALLCONV
+ FPDFImageObj_GetImageDataDecoded(FPDF_PAGEOBJECT image_object,
+                                  void* buffer,
+diff --git a/public/fpdf_edit.h b/public/fpdf_edit.h
+index 46f57a4..95a1564 100644
+--- a/public/fpdf_edit.h
++++ b/public/fpdf_edit.h
+@@ -852,6 +852,11 @@ FPDFImageObj_GetRenderedBitmap(FPDF_DOCUMENT document,
+                                FPDF_PAGE page,
+                                FPDF_PAGEOBJECT image_object);
+ 
++FPDF_EXPORT FPDF_BITMAP FPDF_CALLCONV
++FPDFImageObj_GetRenderedBitmapRGBA(FPDF_DOCUMENT document,
++                                   FPDF_PAGE page,
++                                   FPDF_PAGEOBJECT image_object);
++
+ // Get the decoded image data of |image_object|. The decoded data is the
+ // uncompressed image data, i.e. the raw image data after having all filters
+ // applied. |buffer| is only modified if |buflen| is longer than the length of

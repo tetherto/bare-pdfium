@@ -1,0 +1,50 @@
+diff --git a/core/fpdfapi/parser/cpdf_parser.cpp b/core/fpdfapi/parser/cpdf_parser.cpp
+index 6f89380..b3afc8a 100644
+--- a/core/fpdfapi/parser/cpdf_parser.cpp
++++ b/core/fpdfapi/parser/cpdf_parser.cpp
+@@ -159,6 +159,20 @@ class ObjectsHolderStub final : public CPDF_Parser::ParsedObjectsHolder {
+   bool TryInit() override { return true; }
+ };
+ 
++std::optional<int64_t> FixedWidthNumber(pdfium::span<const char> field) {
++  if (FXSYS_IsDecimalDigit(field.back())) {
++    return std::nullopt;
++  }
++  int64_t value = 0;
++  for (char digit : field.first(field.size() - 1)) {
++    if (!FXSYS_IsDecimalDigit(digit)) {
++      return std::nullopt;
++    }
++    value = value * 10 + FXSYS_DecimalCharToInt(digit);
++  }
++  return value;
++}
++
+ }  // namespace
+ 
+ CPDF_Parser::CPDF_Parser(ParsedObjectsHolder* holder)
+@@ -595,7 +609,10 @@ bool CPDF_Parser::ParseAndAppendCrossRefSubsectionData(
+         info.pos = 0;
+         info.type = ObjectType::kFree;
+       } else {
+-        const FX_SAFE_FILESIZE offset = FXSYS_atoi64(pEntry.data());
++        const std::optional<int64_t> fixed_offset =
++            FixedWidthNumber(pEntry.first(11u));
++        const FX_SAFE_FILESIZE offset =
++            fixed_offset ? *fixed_offset : FXSYS_atoi64(pEntry.data());
+         if (!offset.IsValid()) {
+           return false;
+         }
+@@ -612,8 +629,11 @@ bool CPDF_Parser::ParseAndAppendCrossRefSubsectionData(
+ 
+         // TODO(art-snake): The info.gennum is uint16_t, but version may be
+         // greater than max<uint16_t>. Need to solve this issue.
++        const std::optional<int64_t> fixed_version =
++            FixedWidthNumber(pEntry.subspan(11u, 6u));
+         const int32_t version =
+-            StringToInt(ByteStringView(pEntry.subspan<11u>()));
++            fixed_version ? static_cast<int32_t>(*fixed_version)
++                          : StringToInt(ByteStringView(pEntry.subspan<11u>()));
+         info.gennum = version;
+         info.type = ObjectType::kNormal;
+       }

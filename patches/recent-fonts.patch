@@ -1,0 +1,62 @@
+diff --git a/core/fxge/cfx_fontmapper.cpp b/core/fxge/cfx_fontmapper.cpp
+index 8594e51..b0748f3 100644
+--- a/core/fxge/cfx_fontmapper.cpp
++++ b/core/fxge/cfx_fontmapper.cpp
+@@ -890,9 +890,29 @@ RetainPtr<CFX_FontMapper::FontCacheEntry> CFX_FontMapper::AddFontCacheEntry(
+     FixedSizeDataVector<uint8_t> data) {
+   auto cache_entry = pdfium::MakeRetain<FontCacheEntry>(std::move(data));
+   face_map_[{face_name, weight, italic}].Reset(cache_entry.Get());
++  KeepRecentEntry(cache_entry);
+   return cache_entry;
+ }
+ 
++void CFX_FontMapper::KeepRecentEntry(const RetainPtr<FontCacheEntry>& entry) {
++  static constexpr size_t kRecentEntryBytes = 4 * 1024 * 1024;
++  const auto entry_size = [](const RetainPtr<FontCacheEntry>& item) {
++    return item->FontStream()->span().size();
++  };
++  if (entry_size(entry) > kRecentEntryBytes) {
++    return;
++  }
++  recent_entries_.push_back(entry);
++  size_t total = 0;
++  for (const auto& item : recent_entries_) {
++    total += entry_size(item);
++  }
++  while (total > kRecentEntryBytes) {
++    total -= entry_size(recent_entries_.front());
++    recent_entries_.erase(recent_entries_.begin());
++  }
++}
++
+ RetainPtr<CFX_FontMapper::FontCacheEntry> CFX_FontMapper::GetTTCFontCacheEntry(
+     size_t ttc_size,
+     uint32_t checksum) {
+@@ -907,5 +927,6 @@ RetainPtr<CFX_FontMapper::FontCacheEntry> CFX_FontMapper::AddTTCFontCacheEntry(
+     FixedSizeDataVector<uint8_t> data) {
+   auto new_entry = pdfium::MakeRetain<FontCacheEntry>(std::move(data));
+   ttc_face_map_[{ttc_size, checksum}].Reset(new_entry.Get());
++  KeepRecentEntry(new_entry);
+   return new_entry;
+ }
+diff --git a/core/fxge/cfx_fontmapper.h b/core/fxge/cfx_fontmapper.h
+index 3fd1426..973ac3d 100644
+--- a/core/fxge/cfx_fontmapper.h
++++ b/core/fxge/cfx_fontmapper.h
+@@ -140,6 +140,8 @@ class CFX_FontMapper {
+     uint32_t charset;
+   };
+ 
++  void KeepRecentEntry(const RetainPtr<FontCacheEntry>& entry);
++
+   bool list_loaded_ = false;
+   bool skip_font_enumeration_ = false;
+   ByteString last_family_;
+@@ -155,6 +157,7 @@ class CFX_FontMapper {
+   RetainPtr<CFX_Face> generic_serif_face_;
+   std::map<NameWeightItalic, ObservedPtr<FontCacheEntry>> face_map_;
+   std::map<SizeChecksum, ObservedPtr<FontCacheEntry>> ttc_face_map_;
++  std::vector<RetainPtr<FontCacheEntry>> recent_entries_;
+ };
+ 
+ #endif  // CORE_FXGE_CFX_FONTMAPPER_H_

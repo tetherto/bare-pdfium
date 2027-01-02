@@ -3,7 +3,7 @@ const Doc = require('./lib/doc')
 const { invalid } = require('./lib/errors')
 const { options, bytes, password, passwordCandidates, describe } = require('./lib/args')
 
-let compose = null
+const compose = require('./lib/compose')
 
 function openWith(load, opts) {
   const candidates = passwordCandidates(password(options(opts).password))
@@ -53,6 +53,10 @@ exports.pageCount = function pageCount(pdf, opts) {
 
 exports.render = function render(pdf, page, opts) {
   return edit(pdf, opts, (doc) => doc.render(page, opts))
+}
+
+exports.preview = function preview(pdf, page, opts) {
+  return edit(pdf, opts, (doc) => doc.preview(page, opts))
 }
 
 exports.textPages = function* textPages(pdf, opts) {
@@ -118,7 +122,6 @@ exports.encrypt = function encrypt(pdf, secret, opts) {
 }
 
 function composeInto(content, opts) {
-  compose ??= require('./lib/compose')
   const doc = exports.create()
   try {
     compose(doc, content, opts)
@@ -127,6 +130,11 @@ function composeInto(content, opts) {
     doc.close()
     throw err
   }
+}
+
+exports.fontFaces = function fontFaces(font) {
+  const data = bytes(font, 'font')
+  return require('./lib/ttf').faces(data)
 }
 
 exports.compose = function composePdf(content, opts) {
@@ -164,6 +172,10 @@ async function editAsync(pdf, opts, fn) {
   } finally {
     doc.close()
   }
+}
+
+exports.previewAsync = async function previewAsync(pdf, page, opts) {
+  return await editAsync(pdf, opts, (doc) => doc.previewAsync(page, opts))
 }
 
 exports.mergeAsync = async function mergeAsync(pdfs) {

@@ -46,6 +46,23 @@ export interface AsyncRenderOptions extends RenderOptions {
   }
 }
 
+export interface PreviewOptions {
+  width?: number
+  height?: number
+  format?: 'png' | 'rgba'
+}
+
+export interface AsyncPreviewOptions extends PreviewOptions {
+  signal?: AsyncRenderOptions['signal']
+}
+
+export interface Preview {
+  width: number
+  height: number
+  format: 'png' | 'rgba'
+  data: Uint8Array
+}
+
 export type LoadErrorCode = 'FILE' | 'FORMAT' | 'PASSWORD' | 'SECURITY' | 'PAGE' | 'UNKNOWN'
 
 export interface LoadError extends Error {
@@ -66,7 +83,7 @@ export interface WatermarkOptions extends PageOptions {
   color?: [number, number, number]
   opacity?: number
   position?: 'over' | 'under'
-  font?: Uint8Array | null
+  font?: FontFile | null
 }
 
 export type Color = [number, number, number]
@@ -103,6 +120,7 @@ export type DrawItem =
       lineWidth?: number
     }
   | { type: 'image'; image: Uint8Array; x: number; y: number; width: number; height: number }
+  | { type: 'link'; uri: string; x: number; y: number; width: number; height: number }
 
 export interface AddPageOptions {
   width?: number
@@ -110,7 +128,8 @@ export interface AddPageOptions {
   at?: number
 }
 
-export type Run = string | { text: string; bold?: boolean; italic?: boolean; code?: boolean }
+export type Run =
+  string | { text: string; bold?: boolean; italic?: boolean; code?: boolean; href?: string }
 
 export type Inline = string | Run[]
 
@@ -131,12 +150,15 @@ export type Block =
   | { type: 'rule' }
   | { type: 'pageBreak' }
 
+/** TrueType or OpenType font bytes, or one face of a .ttc or .otc collection (face 0 by default) */
+export type FontFile = Uint8Array | { data: Uint8Array; face?: number }
+
 export type FontSource =
   | 'Helvetica'
   | 'Times'
   | 'Courier'
-  | Uint8Array
-  | { regular: Uint8Array; bold?: Uint8Array; italic?: Uint8Array; boldItalic?: Uint8Array }
+  | FontFile
+  | { regular: FontFile; bold?: FontFile; italic?: FontFile; boldItalic?: FontFile }
 
 export interface ComposeOptions {
   pageSize?: 'A4' | 'A5' | 'Letter' | 'Legal' | [number, number]
@@ -144,6 +166,10 @@ export interface ComposeOptions {
   margin?: number
   font?: FontSource
   monoFont?: FontSource
+  /** fonts tried in order for each character `font` cannot draw; one is embedded only when a character needs it */
+  fallbackFonts?: FontFile[] | null
+  /** colour emoji fonts tried in order for each emoji; without one that has it, an emoji is left out */
+  emojiFonts?: FontFile[] | null
   fontSize?: number
   lineHeight?: number
   pageNumbers?: boolean
@@ -247,6 +273,8 @@ export class Doc {
   /** rasterize one page to RGBA; `scale` maps points to pixels (1 = 72 DPI) */
   render(page: number, opts?: RenderOptions): RasterImage
   renderAsync(page: number, opts?: AsyncRenderOptions): Promise<RasterImage>
+  preview(page: number, opts?: PreviewOptions): Preview
+  previewAsync(page: number, opts?: AsyncPreviewOptions): Promise<Preview>
   /** where each of the page's embedded raster images sits on the page, without decoding them */
   imageBounds(page: number): Bounds[]
   /** the page's embedded raster images, each rendered to RGBA, with where each sits on the page */
@@ -288,8 +316,16 @@ export class Doc {
   findText(page: number, query: string, opts?: FindOptions): TextMatch[]
   /** each run of text PDFium lays out on the page, with its rectangle */
   textSpans(page: number): TextSpan[]
+  /**
+   * x, y, width and height, in that order, of each UTF-16 unit of
+   * extractText(page, { hyphens: 'raw' }); zeros for a space or line break PDFium generated
+   */
+  charBoxes(page: number): Float32Array
+  charBoxesAsync(page: number): Promise<Float32Array>
   addPage(opts?: AddPageOptions): number
-  loadFont(font: string | Uint8Array): number
+  loadFont(font: string | FontFile): number
+  /** text drawn from here on draws its emoji with this font, after any loaded before it */
+  loadEmojiFont(font: FontFile): void
   measureText(text: string, font: number, size: number): number
   fontMetrics(font: number, size: number): { ascent: number; descent: number }
   draw(page: number, items: DrawItem[]): void
@@ -315,6 +351,13 @@ export function render(
   page: number,
   opts?: RenderOptions & OpenOptions
 ): RasterImage
+
+export function preview(pdf: Uint8Array, page: number, opts?: PreviewOptions & OpenOptions): Preview
+export function previewAsync(
+  pdf: Uint8Array,
+  page: number,
+  opts?: AsyncPreviewOptions & OpenOptions
+): Promise<Preview>
 
 /** One-shot: open, stream every page's text, close when the iterator is done. */
 export function textPages(
@@ -386,6 +429,14 @@ export function fillFieldsAsync(
   opts?: OpenOptions
 ): Promise<Uint8Array>
 
+export interface FontFace {
+  family: string
+  style: string
+  name: string
+}
+
+/** the names of each face of a font, or of each face of a .ttc or .otc collection in order */
+export function fontFaces(font: Uint8Array): FontFace[]
 export function compose(content: string | Block[], opts?: ComposeOptions): Uint8Array
 
 export function composeAsync(content: string | Block[], opts?: ComposeOptions): Promise<Uint8Array>

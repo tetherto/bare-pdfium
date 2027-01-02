@@ -1,0 +1,69 @@
+diff --git a/core/fpdfapi/edit/cpdf_font_util.cpp b/core/fpdfapi/edit/cpdf_font_util.cpp
+index 0619ee3..66f91a5 100644
+--- a/core/fpdfapi/edit/cpdf_font_util.cpp
++++ b/core/fpdfapi/edit/cpdf_font_util.cpp
+@@ -7,6 +7,7 @@
+ #include <stdint.h>
+ 
+ #include <algorithm>
++#include <array>
+ #include <map>
+ #include <sstream>
+ #include <utility>
+@@ -22,6 +23,7 @@
+ #include "core/fxcrt/numerics/safe_conversions.h"
+ #include "core/fxcrt/retain_ptr.h"
+ #include "core/fxcrt/span.h"
++#include "core/fxcrt/stl_util.h"
+ #include "core/fxcrt/utf16.h"
+ 
+ namespace {
+@@ -51,13 +53,10 @@ const char kToUnicodeEnd[] =
+ 
+ void AddCharcode(fxcrt::ostringstream& buffer, uint32_t number) {
+   CHECK_LE(number, 0xFFFF);
+-  buffer << "<";
+   char ans[4];
+   FXSYS_IntToFourHexChars(number, ans);
+-  for (char c : ans) {
+-    buffer << c;
+-  }
+-  buffer << ">";
++  const std::array<char, 6> text = {'<', ans[0], ans[1], ans[2], ans[3], '>'};
++  buffer.write(text.data(), text.size());
+ }
+ 
+ // PDF spec 1.7 Section 5.9.2: "Unicode character sequences as expressed in
+@@ -70,11 +69,11 @@ void AddUnicode(fxcrt::ostringstream& buffer, uint32_t unicode) {
+   char unicode_buf[8];
+   pdfium::span<const char> unicode_span = FXSYS_ToUTF16BE(unicode, unicode_buf);
+   CHECK(!unicode_span.empty());
+-  buffer << "<";
+-  for (char c : unicode_span) {
+-    buffer << c;
+-  }
+-  buffer << ">";
++  std::array<char, 10> text;
++  text[0] = '<';
++  fxcrt::Copy(unicode_span, pdfium::span(text).subspan(1u));
++  text[unicode_span.size() + 1] = '>';
++  buffer.write(text.data(), unicode_span.size() + 2);
+ }
+ 
+ }  // namespace
+diff --git a/fpdfsdk/fpdf_edittext.cpp b/fpdfsdk/fpdf_edittext.cpp
+index 727d302..1c92421 100644
+--- a/fpdfsdk/fpdf_edittext.cpp
++++ b/fpdfsdk/fpdf_edittext.cpp
+@@ -262,8 +262,9 @@ RetainPtr<CPDF_Font> LoadCompositeFont(CPDF_Document* doc,
+   std::multimap<uint32_t, uint32_t> to_unicode;
+   std::map<uint32_t, uint32_t> widths;
+   for (const auto& item : char_codes_and_indices) {
+-    if (!pdfium::Contains(widths, item.glyph_index)) {
+-      widths[item.glyph_index] = font->GetGlyphWidth(item.glyph_index);
++    auto [it, inserted] = widths.try_emplace(item.glyph_index, 0);
++    if (inserted) {
++      it->second = font->GetGlyphWidthImpl(item.glyph_index, 0, 0);
+     }
+     to_unicode.emplace(item.glyph_index, item.char_code);
+   }

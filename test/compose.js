@@ -1,7 +1,7 @@
 const test = require('brittle')
 const fs = require('bare-fs')
 const path = require('bare-path')
-const { pdfium, png, wasm } = require('./host')
+const { pdfium, binding, png, wasm } = require('./host')
 
 const JPEG = fs.readFileSync(path.join(__dirname, 'fixtures', 'compose', 'photo.jpg'))
 
@@ -167,6 +167,162 @@ test('draw reuses an image passed as the same buffer', (t) => {
   t.ok(twice.byteLength < once.byteLength * 1.2, `${twice.byteLength} bytes vs ${once.byteLength}`)
 })
 
+const CRC_TABLE = new Uint32Array(256)
+for (let n = 0; n < 256; n++) {
+  let c = n
+  for (let k = 0; k < 8; k++) c = c & 1 ? 0xedb88320 ^ (c >>> 1) : c >>> 1
+  CRC_TABLE[n] = c >>> 0
+}
+
+function pngChunk(type, data) {
+  const body = Buffer.concat([Buffer.from(type, 'latin1'), data])
+  let crc = 0xffffffff
+  for (const byte of body) crc = CRC_TABLE[(crc ^ byte) & 0xff] ^ (crc >>> 8)
+  const head = Buffer.alloc(4)
+  head.writeUInt32BE(data.length)
+  const tail = Buffer.alloc(4)
+  tail.writeUInt32BE((crc ^ 0xffffffff) >>> 0)
+  return Buffer.concat([head, body, tail])
+}
+
+function paeth(left, up, corner) {
+  const estimate = left + up - corner
+  const fromLeft = Math.abs(estimate - left)
+  const fromUp = Math.abs(estimate - up)
+  const fromCorner = Math.abs(estimate - corner)
+  if (fromLeft <= fromUp && fromLeft <= fromCorner) return left
+  return fromUp <= fromCorner ? up : corner
+}
+
+function filteredPng(width, height, channels) {
+  const row = width * channels
+  const pixels = Buffer.alloc(row * height)
+  let x = 88172645
+  for (let i = 0; i < pixels.length; i++) {
+    x ^= x << 13
+    x ^= x >>> 17
+    x ^= x << 5
+    pixels[i] = i % 7 === 0 ? x & 255 : (i * 3) & 255
+  }
+
+  const scan = Buffer.alloc((row + 1) * height)
+  for (let y = 0; y < height; y++) {
+    const filter = y % 5
+    scan[y * (row + 1)] = filter
+    for (let i = 0; i < row; i++) {
+      const left = i >= channels ? pixels[y * row + i - channels] : 0
+      const up = y > 0 ? pixels[(y - 1) * row + i] : 0
+      const corner = y > 0 && i >= channels ? pixels[(y - 1) * row + i - channels] : 0
+      const predicted = [0, left, up, (left + up) >> 1, paeth(left, up, corner)][filter]
+      scan[y * (row + 1) + 1 + i] = (pixels[y * row + i] - predicted) & 255
+    }
+  }
+
+  let a = 1
+  let b = 0
+  for (const byte of scan) {
+    a = (a + byte) % 65521
+    b = (b + a) % 65521
+  }
+  const stored = Buffer.alloc(5)
+  stored[0] = 1
+  stored.writeUInt16LE(scan.length, 1)
+  stored.writeUInt16LE(~scan.length & 0xffff, 3)
+  const check = Buffer.alloc(4)
+  check.writeUInt32BE(((b << 16) | a) >>> 0)
+  const stream = Buffer.concat([Buffer.from([0x78, 0x01]), stored, scan, check])
+
+  const header = Buffer.alloc(13)
+  header.writeUInt32BE(width, 0)
+  header.writeUInt32BE(height, 4)
+  header[8] = 8
+  header[9] = channels === 3 ? 2 : 6
+  const half = stream.length >> 1
+  const file = Buffer.concat([
+    Buffer.from([0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0x0a]),
+    pngChunk('IHDR', header),
+    pngChunk('IDAT', stream.subarray(0, half)),
+    pngChunk('IDAT', stream.subarray(half)),
+    pngChunk('IEND', Buffer.alloc(0))
+  ])
+
+  const rgba = Buffer.alloc(width * height * 4, 255)
+  for (let i = 0; i < width * height; i++) {
+    pixels.copy(rgba, i * 4, i * channels, i * channels + channels)
+  }
+  return { file, rgba }
+}
+
+test('the addon decodes RGB and RGBA PNGs to the pixels bare-png gives', (t) => {
+  for (const channels of [3, 4]) {
+    const { file, rgba } = filteredPng(37, 23, channels)
+    const [pixels] = binding.decodePngs([file])
+    t.ok(pixels, `${channels} channels decode in the addon`)
+    if (!pixels) continue
+    const reference = png.decode(file)
+    const expected = Buffer.from(
+      reference.data.buffer,
+      reference.data.byteOffset,
+      reference.data.byteLength
+    )
+    t.is(pixels[0], reference.width)
+    t.is(pixels[1], reference.height)
+    t.ok(Buffer.from(pixels[2]).equals(expected), `${channels} channels match bare-png`)
+    t.ok(Buffer.from(pixels[2]).equals(rgba), `${channels} channels match the source pixels`)
+  }
+})
+
+test('the addon leaves a PNG it does not handle to bare-png', (t) => {
+  const { file } = filteredPng(8, 8, 3)
+  const header = Buffer.from(file.subarray(16, 29))
+  header[12] = 1
+  const interlaced = Buffer.concat([
+    file.subarray(0, 8),
+    pngChunk('IHDR', header),
+    file.subarray(33)
+  ])
+  t.alike(binding.decodePngs([interlaced, file.subarray(0, 40), Buffer.from('not a png')]), [
+    null,
+    null,
+    null
+  ])
+})
+
+test('draw decodes several PNG images in one call as it does one at a time', (t) => {
+  const images = [gradientPng(60, 40), noisyPng(50, 50), gradientPng(33, 71)]
+  const place = (image, i) => ({
+    type: 'image',
+    image,
+    x: 10 + i * 90,
+    y: 10,
+    width: 80,
+    height: 80
+  })
+  const together = pdfium.create()
+  together.addPage({ width: 300, height: 120 })
+  together.draw(0, images.map(place))
+  const apart = pdfium.create()
+  apart.addPage({ width: 300, height: 120 })
+  images.forEach((image, i) => apart.draw(0, [place(image, i)]))
+  t.ok(together.render(0).data.equals(apart.render(0).data))
+  together.close()
+  apart.close()
+})
+
+test('a PNG with bytes after its end draws like the same PNG without them', (t) => {
+  const clean = noisyPng(40, 30)
+  const padded = Buffer.concat([clean, Buffer.from('bytes after IEND')])
+  const drawn = (image) => {
+    const doc = pdfium.create()
+    doc.addPage({ width: 100, height: 100 })
+    doc.draw(0, [{ type: 'image', image, x: 10, y: 10, width: 80, height: 60 }])
+    const { data } = doc.render(0)
+    doc.close()
+    return data
+  }
+  t.ok(drawn(clean).equals(drawn(padded)))
+})
+
 test('opaque images have no soft mask and translucent ones keep it', (t) => {
   t.is(count(pdfium.compose([{ type: 'image', data: noisyPng(40, 40) }]), /\/SMask/g), 0)
   t.is(count(pdfium.compose([{ type: 'image', data: noisyPng(40, 40, 128) }]), /\/SMask/g), 1)
@@ -286,7 +442,30 @@ test('pageBox of an uncropped page is the whole page', (t) => {
 test('draw rejects bad items', (t) => {
   const doc = pdfium.create()
   doc.addPage()
-  t.exception.all(() => doc.draw(0, [{ type: 'circle' }]), /type of text, rect, line, image/)
+  t.exception.all(() => doc.draw(0, [{ type: 'circle' }]), /type of text, rect, line, image, link/)
+  t.exception.all(
+    () => doc.draw(0, [{ type: 'link', uri: '', x: 0, y: 0, width: 1, height: 1 }]),
+    /link uri must be a well-formed string/
+  )
+  t.exception.all(
+    () =>
+      doc.draw(0, [
+        {
+          type: 'link',
+          uri: 'https://a.example/' + 'é'.repeat(1400),
+          x: 0,
+          y: 0,
+          width: 1,
+          height: 1
+        }
+      ]),
+    /8192 characters once encoded/
+  )
+  t.exception.all(
+    () =>
+      doc.draw(0, [{ type: 'link', uri: 'https://a.example', x: 0, y: 0, width: 0, height: 1 }]),
+    /link width must be greater than 0/
+  )
   t.exception.all(
     () => doc.draw(0, [{ type: 'rect', x: 0, y: 0, width: 1 }]),
     /height must be a number/
@@ -632,6 +811,159 @@ test('compose moves a heading when the gap under it leaves room for one line', (
   )
   t.absent(pages[0].includes('Stranded?'), 'the heading is not left at the foot of the page')
   t.alike(pages[1], ['Stranded?', 'x1', 'x2', 'x3'])
+})
+
+function linksOf(pdf) {
+  const doc = pdfium.open(pdf)
+  const links = []
+  for (let page = 0; page < doc.pageCount(); page++) {
+    for (const link of doc.links(page)) links.push({ ...link, page })
+  }
+  doc.close()
+  return links
+}
+
+function around(link, rect) {
+  const inside = (x, y) =>
+    x >= link.x - 0.5 &&
+    x <= link.x + link.width + 0.5 &&
+    y >= link.y - 0.5 &&
+    y <= link.y + link.height + 0.5
+  return inside(rect.x + rect.width / 2, rect.y + rect.height / 2)
+}
+
+test('draw adds a link that opens its URI', (t) => {
+  const doc = pdfium.create()
+  doc.addPage({ width: 300, height: 200 })
+  doc.draw(0, [
+    { type: 'link', uri: 'https://example.com/a', x: 20, y: 30, width: 100, height: 14 }
+  ])
+  const [link] = linksOf(doc.save())
+  doc.close()
+  t.is(link.uri, 'https://example.com/a')
+  t.is(link.page, 0)
+  t.ok(Math.abs(link.x - 20) < 0.01 && Math.abs(link.y - 30) < 0.01)
+  t.ok(Math.abs(link.width - 100) < 0.01 && Math.abs(link.height - 14) < 0.01)
+})
+
+test('draw percent-encodes a link URI outside ASCII', (t) => {
+  const doc = pdfium.create()
+  doc.addPage()
+  doc.draw(0, [
+    { type: 'link', uri: 'https://exemplo.com.br/café 1', x: 0, y: 0, width: 10, height: 10 }
+  ])
+  t.is(linksOf(doc.save())[0].uri, 'https://exemplo.com.br/caf%C3%A9%201')
+  doc.close()
+})
+
+test('compose makes Markdown links clickable over their text', (t) => {
+  const pdf = pdfium.compose(
+    [
+      '# Report with [a **bold** link](https://example.com/h)',
+      '',
+      'See [the docs](https://example.com/a_(b)) and [mail](mailto:a@b.co).',
+      '',
+      '| Site | URL |',
+      '|---|---|',
+      '| A | [open](https://table.example) |'
+    ].join('\n')
+  )
+  const links = linksOf(pdf)
+  t.alike(
+    links.map((link) => link.uri),
+    ['https://example.com/h', 'https://example.com/a_(b)', 'mailto:a@b.co', 'https://table.example']
+  )
+  const doc = pdfium.open(pdf)
+  for (const [link, text] of links.map((link, i) => [
+    link,
+    ['a bold link', 'the docs', 'mail', 'open'][i]
+  ])) {
+    const [found] = doc.findText(0, text)
+    t.ok(
+      found.rects.every((rect) => around(link, rect)),
+      `${text} is inside its link`
+    )
+  }
+  doc.close()
+})
+
+test('compose links bare and angle-bracket URLs without their trailing punctuation', (t) => {
+  const pdf = pdfium.compose(
+    'Go to <https://angle.example/x?y=1>, or https://bare.example/path_(x)). Then https://end.example.'
+  )
+  t.alike(
+    linksOf(pdf).map((link) => link.uri),
+    ['https://angle.example/x?y=1', 'https://bare.example/path_(x)', 'https://end.example']
+  )
+  t.ok(texts(pdf)[0].includes('https://bare.example/path_(x)).'))
+})
+
+test('compose links only web and mail addresses', (t) => {
+  const pdf = pdfium.compose(
+    [
+      '[rel](./file.pdf) [js](javascript:alert(1)) [ftp](ftp://a.example)',
+      '![img](https://img.example/a.png) `https://code.example` xhttps://word.example',
+      '',
+      '```',
+      'https://fence.example',
+      '```'
+    ].join('\n')
+  )
+  t.alike(linksOf(pdf), [])
+  t.ok(texts(pdf)[0].includes('rel js ftp'))
+})
+
+test('compose links runs that carry an href', (t) => {
+  const pdf = pdfium.compose([
+    { type: 'paragraph', text: ['Open ', { text: 'the site', href: 'https://runs.example' }] },
+    { type: 'list', items: [[{ text: 'item', href: 'https://list.example' }]] }
+  ])
+  t.alike(
+    linksOf(pdf).map((link) => link.uri),
+    ['https://runs.example', 'https://list.example']
+  )
+})
+
+test('compose links an image inside a link label to the outer target', (t) => {
+  const pdf = pdfium.compose(
+    [
+      '[Download ![icon](https://cdn.example/i.png) now](https://example.com/get)',
+      '',
+      '[![CI](https://img.example/b.svg)](https://ci.example)'
+    ].join('\n')
+  )
+  t.alike(
+    linksOf(pdf).map((link) => link.uri),
+    ['https://example.com/get', 'https://ci.example']
+  )
+  t.ok(texts(pdf)[0].includes('Download icon now'))
+})
+
+test('compose prints a link no PDF link can hold as plain text', (t) => {
+  const long = 'https://a.example/' + 'x'.repeat(9000)
+  const wide = 'https://ja.example/' + 'é'.repeat(1400)
+  const pdf = pdfium.compose(`see ${long}\n\n[wiki](${wide}) and [ok](https://ok.example)`)
+  t.alike(
+    linksOf(pdf).map((link) => link.uri),
+    ['https://ok.example']
+  )
+  t.ok(texts(pdf).join('\n').includes('wiki and ok'))
+})
+
+test('compose links every line a wrapped link covers', (t) => {
+  const url = 'https://wrap.example/' + 'a'.repeat(150)
+  const links = linksOf(pdfium.compose(`Long: [${'word '.repeat(40)}](${url}) ${url}`))
+  t.ok(links.length >= 4, `${links.length} link areas`)
+  t.ok(links.every((link) => link.uri === url))
+  const tops = new Set(links.map((link) => Math.round(link.y)))
+  t.is(tops.size, links.length, 'one area per line')
+})
+
+test('compose links a URL on the page it lands on', (t) => {
+  const pdf = pdfium.compose('Filler.\n\n'.repeat(80) + 'See https://late.example')
+  const [link] = linksOf(pdf)
+  t.is(link.uri, 'https://late.example')
+  t.is(link.page, pdfium.pageCount(pdf) - 1)
 })
 
 test('compose and draw errors carry a code', (t) => {

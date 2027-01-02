@@ -37,6 +37,9 @@ doc.pageFlags(0)
 // => { width, height, data }, RGBA on a white background
 doc.render(0, { scale: 2 })
 
+// => { width, height, format, data }, a PNG no wider than 320 px
+doc.preview(0, { width: 320 })
+
 // => [{ width, height, data, bounds: { x, y, width, height } }, ...], the page's embedded images
 doc.extractImages(0)
 
@@ -53,7 +56,10 @@ doc.close()
 - `open(bytes)` vs `openFile(path)` — `open` copies the whole file into memory and
   holds it for the document's life; `openFile` hands PDFium a read callback so it
   pulls pages from disk on demand, which keeps a large PDF from sitting in memory
-  twice. The returned handle is identical either way.
+  twice. On macOS and iOS, `open` shares a buffer of 256 KB or more with the
+  caller copy-on-write instead of copying it, so the document still sees the
+  bytes as they were when it was opened. The returned handle is identical either
+  way.
 - `pageFlags(page)` — `hasImage` is true when the page's images cover more than
   ~5% of it between them, so a figure sliced into tiles counts while a lone
   decoration does not. An image drawn under 8pt across is a rule or a sliver and
@@ -66,6 +72,16 @@ doc.close()
   (`{ x, y, width, height }` in points from the bottom-left corner of the page
   as displayed) renders only that region, at the same scale, so a viewer can
   draw a zoomed-in page as tiles instead of one bitmap past the `LIMIT`.
+- `preview(page, { width, height, format })` — the page scaled to fit a box of
+  pixels, for a thumbnail or a document preview. `width` and `height` are the
+  most the preview may measure, the page keeps its proportions, and with neither
+  given the box is 512 by 512; with one given the other side is free. `format`
+  is `'png'` (the default), where `data` is a PNG file ready to write or send, or
+  `'rgba'`, where `data` is the same row-major RGBA buffer `render` returns. The
+  result names its `format` next to `width`, `height` and `data`. A text page at
+  the default size is about 100 KB as a PNG and 724 KB as RGBA, and encoding the
+  PNG takes several times as long as the render itself, so ask for `'rgba'` when
+  the pixels go straight to a canvas or texture.
 - `imageBounds(page)` — where each of the page's embedded raster images sits, as
   `{ x, y, width, height }` in PDF points from the bottom-left corner, including
   images drawn by form XObjects. Nothing is decoded, so it is cheap enough to
@@ -142,6 +158,9 @@ doc.findText(0, 'revenue', { matchCase: false, wholeWord: false })
 
 // => [{ text, x, y, width, height }, ...], each run of text and where it is
 doc.textSpans(0)
+
+// => Float32Array [x, y, width, height, ...], the box of each character of the text
+doc.charBoxes(0)
 ```
 
 All positions are in PDF points in the page's own space, before its crop box and
@@ -161,6 +180,18 @@ highlight; its `index` and `length` count characters of the text layer as
 `extractText(page, { hyphens: 'raw' })` returns it. `textSpans` gives the runs
 PDFium lays out, which is what a viewer needs to let people select text.
 
+`charBoxes` gives every character's box in one pass over the page, where
+`findText` builds the page's text layer again on every call. It holds four
+numbers, `x, y, width, height`, for each UTF-16 unit of
+`extractText(page, { hyphens: 'raw' })`, so the unit at index `i` of that string
+has its box at `4 * i`, and a word found at `i` with `indexOf` spans the boxes of
+`i` to `i + word.length - 1`. The box is the glyph's own bounds
+(`FPDFText_GetCharBox`), not the line's height, so it is tight enough to test
+for a strike-through. A space or line break PDFium inserted between runs has
+no glyph and gets zeros; the U+FFFE that marks a line-end hyphen gets the
+hyphen's box. `hyphens: 'keep'` keeps every index too; `'join'` and `clip: true`
+drop characters, so look boxes up by the raw text.
+
 ### Async
 
 Every call above is synchronous and blocks the event loop while PDFium works. For
@@ -175,9 +206,14 @@ for await (const { page, text } of doc.textPagesAsync()) {
 }
 ```
 
-- `renderAsync(page, opts)`, `extractTextAsync(page, opts)` and
-  `textPagesAsync(opts)` return the same results as `render`, `extractText` and
-  `textPages`.
+- `renderAsync(page, opts)`, `previewAsync(page, opts)`,
+  `extractTextAsync(page, opts)`, `textPagesAsync(opts)` and
+  `charBoxesAsync(page)` return the same results as `render`, `preview`,
+  `extractText`, `textPages` and `charBoxes`.
+- `previewAsync` renders on the worker thread and takes the same `signal` as
+  `renderAsync`. A PNG is encoded back on the event loop once the pixels arrive;
+  `format: 'rgba'` skips that. `pdfium.previewAsync(bytes, page, opts)` is the
+  one-shot form.
 - `renderAsync` takes a `signal` from an `AbortController` (for example
   [`bare-abort-controller`](https://github.com/holepunchto/bare-abort-controller)).
   Aborting rejects with `ABORTED`, the signal's `reason` as its `cause`: a render
@@ -229,28 +265,28 @@ try {
 Every other error carries an `err.code` too, so callers can branch without
 matching messages. Async calls reject with the same codes.
 
-| `err.code`         | meaning                                                                                                      |
-| ------------------ | ------------------------------------------------------------------------------------------------------------ |
-| `INVALID_ARGUMENT` | an option or argument has the wrong type or value (a `TypeError` or `RangeError`)                            |
-| `PAGE_RANGE`       | a page index past the end of the document                                                                    |
-| `PAGE`             | a page, or its text layer, could not be loaded                                                               |
-| `CLOSED`           | the document was closed, including before a queued async call ran                                            |
-| `LIMIT`            | `render` past 20000 px per side or 40 MP, or `extractImages` past 40 MP for one image or 160 MP for the page |
-| `ABORTED`          | `renderAsync` was cancelled through its `signal`                                                             |
-| `MEMORY`           | a bitmap could not be allocated                                                                              |
-| `UNSUPPORTED_TEXT` | text the font cannot draw: outside the built-in fonts, or missing from a TrueType                            |
-| `FONT`             | a font failed to load, or a draw item names one the document has not loaded                                  |
-| `IMAGE`            | image data is not a PNG or JPEG PDFium can embed                                                             |
-| `IMPORT`           | pages could not be copied between documents                                                                  |
-| `FORM`             | the document's form could not be loaded                                                                      |
-| `NO_FORM`          | the document has no form fields                                                                              |
-| `FIELD_NOT_FOUND`  | `fillFields` names a field the form does not have                                                            |
-| `FIELD_READ_ONLY`  | the field is read-only                                                                                       |
-| `FIELD_TYPE`       | the field is a button or signature, which cannot be filled                                                   |
-| `FIELD_REJECTED`   | the field did not take the value when read back                                                              |
-| `SAVE`             | PDFium could not write the document                                                                          |
-| `ENCRYPT`          | the saved PDF could not be encrypted                                                                         |
-| `EDIT`             | PDFium refused an edit (a page, text object or shape could not be created)                                   |
+| `err.code`         | meaning                                                                                                                   |
+| ------------------ | ------------------------------------------------------------------------------------------------------------------------- |
+| `INVALID_ARGUMENT` | an option or argument has the wrong type or value (a `TypeError` or `RangeError`)                                         |
+| `PAGE_RANGE`       | a page index past the end of the document                                                                                 |
+| `PAGE`             | a page, or its text layer, could not be loaded                                                                            |
+| `CLOSED`           | the document was closed, including before a queued async call ran                                                         |
+| `LIMIT`            | `render` or `preview` past 20000 px per side or 40 MP, or `extractImages` past 40 MP for one image or 160 MP for the page |
+| `ABORTED`          | `renderAsync` or `previewAsync` was cancelled through its `signal`                                                        |
+| `MEMORY`           | a bitmap could not be allocated                                                                                           |
+| `UNSUPPORTED_TEXT` | text the font cannot draw: outside the built-in fonts, or missing from a TrueType                                         |
+| `FONT`             | a font failed to load, or a draw item names one the document has not loaded                                               |
+| `IMAGE`            | image data is not a PNG or JPEG PDFium can embed                                                                          |
+| `IMPORT`           | pages could not be copied between documents                                                                               |
+| `FORM`             | the document's form could not be loaded                                                                                   |
+| `NO_FORM`          | the document has no form fields                                                                                           |
+| `FIELD_NOT_FOUND`  | `fillFields` names a field the form does not have                                                                         |
+| `FIELD_READ_ONLY`  | the field is read-only                                                                                                    |
+| `FIELD_TYPE`       | the field is a button or signature, which cannot be filled                                                                |
+| `FIELD_REJECTED`   | the field did not take the value when read back                                                                           |
+| `SAVE`             | PDFium could not write the document                                                                                       |
+| `ENCRYPT`          | the saved PDF could not be encrypted                                                                                      |
+| `EDIT`             | PDFium refused an edit (a page, text object or shape could not be created)                                                |
 
 ### Lifetime
 
@@ -293,6 +329,9 @@ pdfium.pageCount(bytes)
 
 // open, render one page, close
 pdfium.render(bytes, 0, { scale: 2 })
+
+// open, preview one page, close
+pdfium.preview(bytes, 0, { width: 320, format: 'rgba' })
 
 // open, stream every page's text, close when the iterator is done
 pdfium.textPages(bytes, { hyphens: 'join' })
@@ -344,15 +383,15 @@ doc.save({
   or reached twice through the page tree, is rotated or stamped once.
 - `watermark(text, opts)`:
 
-  | option     | default           | effect                                                         |
-  | ---------- | ----------------- | -------------------------------------------------------------- |
-  | `pages`    | every page        | which pages to stamp                                           |
-  | `size`     | fit to the page   | font size in points; by default the text fills 80% of the page |
-  | `angle`    | `45`              | degrees counterclockwise, as the page is displayed             |
-  | `color`    | `[128, 128, 128]` | `[r, g, b]`, each 0-255                                        |
-  | `opacity`  | `0.3`             | 0 to 1                                                         |
-  | `position` | `'over'`          | `'over'` the content, or `'under'` it                          |
-  | `font`     | Helvetica Bold    | TrueType font bytes, needed for text outside Latin-1           |
+  | option     | default           | effect                                                          |
+  | ---------- | ----------------- | --------------------------------------------------------------- |
+  | `pages`    | every page        | which pages to stamp                                            |
+  | `size`     | fit to the page   | font size in points; by default the text fills 80% of the page  |
+  | `angle`    | `45`              | degrees counterclockwise, as the page is displayed              |
+  | `color`    | `[128, 128, 128]` | `[r, g, b]`, each 0-255                                         |
+  | `opacity`  | `0.3`             | 0 to 1                                                          |
+  | `position` | `'over'`          | `'over'` the content, or `'under'` it                           |
+  | `font`     | Helvetica Bold    | font bytes or `{ data, face }`, needed for text outside Latin-1 |
 
   `'under'` is hidden by any page that paints an opaque background, such as a
   scan, so the default is `'over'` with some transparency. The page's content
@@ -476,48 +515,108 @@ const same = pdfium.compose([
   their content, wrap their cells and repeat the header row on every page they
   cross. Images keep their aspect ratio and shrink to fit.
 - Block `text`, list items and table cells take a string, where `**bold**`,
-  `*italic*` and `` `code` `` are applied, or an array of runs
-  `{ text, bold, italic, code }`. A paragraph can take `align: 'center'`, and an
+  `*italic*`, `` `code` `` and links are applied, or an array of runs
+  `{ text, bold, italic, code, href }`. A paragraph can take `align: 'center'`, and an
   ordered list `start`.
+- Links are clickable: `[text](url)`, `<url>`, a bare `https://` URL, or a run's
+  `href`. Their text is blue and underlined, and every line it wraps onto opens
+  the URL. Only `http`, `https` and `mailto` links are made; any other target,
+  such as a relative path, prints its text alone. A bare URL leaves out trailing
+  punctuation and a `)` that closes nothing, as GitHub does.
 - Markdown covers headings, paragraphs (a line ending in two spaces or `\`
   breaks), bullet and numbered lists with nesting, block quotes, fenced code,
   GitHub tables, rules, `\pagebreak` and images. An image draws only from a
   `data:` URI, as the input is a string with no files beside it; any other
   source prints its alt text.
-- Images are PNG or JPEG bytes. JPEGs are embedded as they are, and PNGs are
-  decoded with [`bare-png`](https://github.com/holepunchto/bare-png), loaded only
-  when one is used. A PNG with no transparency is stored without an alpha mask.
+- Images are PNG or JPEG bytes. JPEGs are embedded as they are. A PNG that is
+  8-bit RGB or RGBA, not interlaced and intact is decoded by the addon itself;
+  any other PNG is decoded with
+  [`bare-png`](https://github.com/holepunchto/bare-png), loaded only when one is
+  used. A PNG with no transparency is stored without an alpha mask.
 - An image used more than once is stored once: every use draws the same
   embedded copy. `compose` does this for repeated blocks with the same `data`;
   `draw` does it within a document when you pass the same `Buffer` again.
 
-| option        | default       | effect                                                                                            |
-| ------------- | ------------- | ------------------------------------------------------------------------------------------------- |
-| `pageSize`    | `'A4'`        | `'A4'`, `'A5'`, `'Letter'`, `'Legal'`, or `[width, height]` in points                             |
-| `landscape`   | `false`       | turn the page size sideways                                                                       |
-| `margin`      | `56.69`       | points on every side (20 mm)                                                                      |
-| `font`        | `'Helvetica'` | `'Helvetica'`, `'Times'`, `'Courier'`, TrueType bytes, or `{ regular, bold, italic, boldItalic }` |
-| `monoFont`    | `'Courier'`   | the same, for code                                                                                |
-| `fontSize`    | `11`          | body size in points; headings scale from it                                                       |
-| `lineHeight`  | `1.4`         | line spacing as a multiple of the font size                                                       |
-| `pageNumbers` | `false`       | print `n / m` at the foot of each page                                                            |
-| `encrypt`     | none          | `{ password, ownerPassword, permissions }`, as for `save`                                         |
+| option          | default       | effect                                                                                            |
+| --------------- | ------------- | ------------------------------------------------------------------------------------------------- |
+| `pageSize`      | `'A4'`        | `'A4'`, `'A5'`, `'Letter'`, `'Legal'`, or `[width, height]` in points                             |
+| `landscape`     | `false`       | turn the page size sideways                                                                       |
+| `margin`        | `56.69`       | points on every side (20 mm)                                                                      |
+| `font`          | `'Helvetica'` | `'Helvetica'`, `'Times'`, `'Courier'`, TrueType bytes, or `{ regular, bold, italic, boldItalic }` |
+| `monoFont`      | `'Courier'`   | the same, for code                                                                                |
+| `fallbackFonts` | none          | fonts tried in order for each character `font` cannot draw                                        |
+| `emojiFonts`    | none          | colour emoji fonts tried in order for each emoji                                                  |
+| `fontSize`      | `11`          | body size in points; headings scale from it                                                       |
+| `lineHeight`    | `1.4`         | line spacing as a multiple of the font size                                                       |
+| `pageNumbers`   | `false`       | print `n / m` at the foot of each page                                                            |
+| `encrypt`       | none          | `{ password, ownerPassword, permissions }`, as for `save`                                         |
 
 The built-in fonts draw Western European text: Latin-1 and the rest of Windows
 code page 1252, such as curly quotes, dashes and `€`. For the rest, emoji and
 the invisible characters around them (variation selectors, joiners, skin tones,
-flags) are left out with any font, since PDFium cannot draw color glyphs. With
+flags) are left out with any font unless `emojiFonts` has them. With
 the built-in fonts, common symbols become their nearest plain form (`→` is
 `->`, `≥` is `>=`, `✓` is `v`, other bullets are `•`), accented letters outside
 Latin-1 lose their accent (`ő` is `o`, `ł` is `l`), and other symbols are left
 out. Letters and digits they cannot draw, such as Chinese or Cyrillic, throw and
 name the characters, since dropping them would lose the text; pass TrueType
 fonts for them. The watermark follows the same rules. Each style falls back to
-`regular` when its own font is not given. PDFium embeds the whole font file,
-since it cannot subset one, so a large font such as a pan-Unicode one makes a
-large PDF; prefer a font that covers only the scripts you need. Glyphs are
-placed one after another without shaping, so scripts that need shaping, such
-as Arabic, or Devanagari conjuncts, do not come out right.
+`regular` when its own font is not given.
+
+`fallbackFonts` keeps the body in `font` and sends each word it cannot draw to
+the first fallback whose character map has all of it, or else each character to
+the first that has it, so Latin text stays in Helvetica while Chinese or
+Cyrillic comes from, say, a system font. A fallback is read and embedded only
+once a character needs it. A fallback PDFium cannot load, such as a variable
+CFF2 font, or whose licence forbids embedding (OS/2 `fsType` 2) is skipped, and
+no fallback takes a script that needs shaping, such as Arabic or Thai. Only when
+no fallback has a character do the rules above apply to it. Every style and the code font share
+the fallbacks. A line may break between two Chinese, Japanese or Korean
+characters, as that text has no spaces, but not before closing punctuation such
+as `。` or after opening punctuation such as `「`.
+
+A font can be TrueType or OpenType bytes, or `{ data, face }` for one face of a
+`.ttc` or `.otc` collection (face 0 by default), which is embedded on its own.
+An embedded font keeps only the glyphs the document draws, so a pan-Unicode or
+CJK font adds kilobytes, not megabytes. Fonts already in a PDF you open are left
+as they are, and a document that imported pages keeps every font whole, since an
+imported page may draw from a loaded font in a way the cut cannot see. A style
+is loaded only when text uses it, apart from the body font, whose metrics set
+every line, and a font loaded twice is embedded once. A font whose licence lets
+it be embedded only whole (OS/2 `fsType` bit 8) keeps every font of its document
+whole.
+`pdfium.fontFaces(bytes)` lists each face's `{ family, style, name }`, to pick
+one of a collection by language or weight. Where a font draws several characters with one glyph, such as an
+ideograph and its Kangxi radical, the text reads back as the plain character.
+Glyphs are placed one after another without shaping, so scripts that need
+shaping, such as Arabic, or Devanagari conjuncts, do not come out right.
+
+`emojiFonts` draws emoji from the fonts a system keeps for them, such as Apple
+Color Emoji or Noto Color Emoji, passed as bytes or `{ data, face }` and read in
+place, so a large collection is not copied. An emoji keeps its colour, takes the
+size of the text around it, and is still text to a reader: it can be selected,
+searched and copied out, sequence and all. Each emoji is shaped as a whole, so a
+family, a flag, a keycap or a skin tone that the font draws as one glyph comes
+out as one, and one it does not is drawn as its parts. Three kinds of glyph are
+drawn: a PNG bitmap (`sbix`, as in Apple Color Emoji, and `CBDT`, as in Noto
+Color Emoji), stored once however often it is used at about 10 kB an emoji;
+layers of flat colour (`COLR` version 0, as in Twemoji and Windows 10's Segoe UI
+Emoji), kept as vectors; and a plain outline, as in the monochrome Noto Emoji,
+filled with the colour of the text. Gradient glyphs (`COLR` version 1, the only
+kind in the `NotoColorEmoji.ttf` of Android 13 and later, and in Fedora's) and
+SVG glyphs are not drawn, so pass a font of another kind first or as well:
+Android ships `NotoColorEmojiLegacy.ttf` and `NotoColorEmojiFlags.ttf` as
+bitmaps. The fonts
+are tried in order, and the first that draws all of an emoji draws it; an emoji
+none of them has is left out as before. A character that Unicode shows as text
+unless asked, such as `©` or `✔`, stays with `font` or a fallback that draws it
+and goes to the emoji fonts only when none does, or when the emoji selector
+follows it. A line may break before or after an emoji but not inside one. A font
+whose licence forbids embedding or subsetting (OS/2 `fsType` 2 or bit 8) is
+skipped, and one that allows only its bitmaps (bit 9) gives no outlines. Only
+the outlines of TrueType (`glyf`) fonts are read. The watermark still leaves
+emoji out. An emoji font is large, 190 MB for Apple's, so read one only for text
+that has emoji.
 
 `composeAsync` saves on the worker thread; the layout itself runs on the calling
 thread.
@@ -528,6 +627,7 @@ The pieces `compose` is built from are there to draw on any page:
 const doc = pdfium.create()
 doc.addPage({ width: 595.28, height: 841.89 }) // => the new page's index; `at` inserts
 const font = doc.loadFont('Helvetica-Bold') // a built-in font name, or TrueType bytes
+doc.loadEmojiFont(emojiBytes) // text drawn from here on draws its emoji with this font
 
 doc.measureText('Total', font, 12) // => width in points
 doc.fontMetrics(font, 12) // => { ascent, descent }
@@ -536,15 +636,20 @@ doc.draw(0, [
   { type: 'text', text: 'Total', font, size: 12, x: 72, y: 720, color: [0, 0, 0] },
   { type: 'rect', x: 72, y: 700, width: 200, height: 1, fill: [0, 0, 0] },
   { type: 'line', x1: 72, y1: 690, x2: 272, y2: 690, color: [150, 150, 150], lineWidth: 0.5 },
-  { type: 'image', image: jpegBytes, x: 72, y: 500, width: 200, height: 150 }
+  { type: 'image', image: jpegBytes, x: 72, y: 500, width: 200, height: 150 },
+  { type: 'link', uri: 'https://example.com', x: 72, y: 480, width: 80, height: 14 }
 ])
 ```
 
 Coordinates are PDF points from the bottom-left corner of the page, and `y` for
 text is its baseline. A rectangle takes `fill`, `stroke` and `lineWidth`, and
-text and fills take `opacity`. The built-in fonts are Helvetica, Times and
-Courier in regular, bold, italic (oblique) and bold italic. `drawAsync` runs
-the drawing on the worker thread.
+text and fills take `opacity`. A link is an invisible area that opens its `uri`;
+characters outside ASCII are percent-encoded, as a PDF link holds ASCII only. The built-in fonts are Helvetica, Times and
+Courier in regular, bold, italic (oblique) and bold italic. `loadEmojiFont`
+takes what `emojiFonts` does, and each call adds a font to try after the ones
+before it; `measureText` counts the emoji they draw. An emoji takes the
+`opacity` of its text, and its `color` only where the glyph has none of its
+own. `drawAsync` runs the drawing on the worker thread.
 
 ### Types
 
@@ -562,11 +667,12 @@ and the Bare toolchain (`npm i -g bare-make`).
 
 `DEPS` pins PDFium, which pins everything it builds with. Fetch it with gclient
 into a directory of its own, with this repository checked out as
-`pdfium/bare-pdfium` inside it:
+`pdfium/bare-pdfium` inside it. gclient refuses a symlink there, so clone or
+copy it in:
 
 ```sh
 mkdir -p pdfium/pdfium && cd pdfium
-ln -s <path to bare-pdfium> pdfium/bare-pdfium
+git clone https://github.com/tetherto/bare-pdfium.git pdfium/bare-pdfium
 gclient config --name pdfium/bare-pdfium --unmanaged --custom-var checkout_configuration=minimal https://github.com/tetherto/bare-pdfium.git
 gclient sync --no-history --shallow
 ln -s pdfium/buildtools buildtools
@@ -586,7 +692,61 @@ nesting limit. `page-object-number` adds `FPDFPage_GetObjectNumber`, which
 lets edits find a page listed twice in the page tree. `lazy-shared-object-scan`
 makes regenerating a page's content walk the document's object tree only when
 the page's content streams might be shared, instead of on every page, which made
-`watermark` and `draw` across many pages quadratic. Then build PDFium for a target from
+`watermark` and `draw` across many pages quadratic. `xobject-resource-names`
+gives an image or form drawn many times on a page one resource name, where each
+drawing took a new one found by counting up from 1, which made a page of emoji
+or of one repeated image quadratic and its resources as long as its content. `tounicode-one-per-glyph` names a glyph
+that several characters share by the plain character in a new font's
+`ToUnicode`, rather than a control code or a radical, and lets text in a new
+font find any character the font's own character map draws. `harfbuzz-atexit`
+lets HarfBuzz, which cuts embedded fonts to their glyphs and shapes emoji, free
+its lazily made globals at exit. `page-resource-check` stops the
+`lazy-shared-object-scan` check from aborting on a page tree entry that is not
+a page. `jpeg-source-copy` has the JPEG decoder correct a broken header or
+trailer in its own copy of the image, never in the bytes it was given, which
+`stream-in-place` makes the document's, and refuse to decode again an image
+whose rows no longer fit the buffer made for them.
+
+Five patches add entry points the binding calls: `page-insert` adds
+`FPDFPage_Insert`, which adds a page without loading it,
+`page-without-content` adds `FPDF_LoadPageWithoutContent` for the calls that
+only read a page's dictionary, `shared-fonts` loads font dictionaries that
+are equal once per document and writes one per document, `png-inflate` adds
+`FPDF_InflateSegments` and `FPDF_Crc32` for the binding's PNG decoder, and
+`rendered-bitmap-rgba` adds `FPDFImageObj_GetRenderedBitmapRGBA`.
+
+The rest make PDFium faster and leave what it reads, renders and extracts as
+it was: `aes-armv8`, `clone-visited`, `encoding-lookup`, `faster-font-load`,
+`faster-text-layer`, `flate-rows`, `font-embedding`, `font-tables`,
+`glyph-lookup`, `object-parser`, `object-tree-traversal`, `opaque-span`,
+`page-image-streaming`, `parse-and-write-paths`, `quicker-create`,
+`recent-objects`, `short-compare`, `stretch-rows`, `text-blend`,
+`xref-entries` and `xref-storage`. The commit that added each one says what it
+changes. Some trade something for the time they save:
+
+- `deflate-level` compresses the streams PDFium writes at zlib level 3 instead
+  of 6. Content streams come out about 5% larger.
+- `recent-fonts` and `recent-glyphs` keep some font data after the documents
+  using it close, so the next document neither reads the files nor draws the
+  glyphs again: the system font files PDFium loaded last, up to 4 MB, and the
+  glyphs it rasterised from system and built-in fonts together with the font
+  files those glyphs come from, up to 8 MB. A font file larger than its limit
+  is never kept.
+- `stream-data-on-demand` and `stream-in-place` read a stream's bytes from the
+  document's source when they are used, in place when the document was opened
+  from memory, instead of copying every stream at parse time. A stream
+  therefore needs its document's source for as long as it lives, which holds
+  for every stream the binding hands out.
+- `read-ahead-inflate` and `stream-encoding-threads` use more than one thread:
+  an image of 256 KB or more is inflated on a second thread while its rows are
+  converted and scaled, with at most eight such threads at once in the
+  process, and a save compresses a new document's streams of 32 KB or more on
+  up to eight threads. The binding likewise decodes the PNG images of one
+  `draw` or `compose` call on up to eight threads. An inflating thread is
+  joined once its image's last rows are read or the page drawing it is
+  released; the others join before the call returns.
+
+Then build PDFium for a target from
 [`gn/target/`](gn/target). Revert the patches with `git apply --reverse` before the next
 `gclient sync`, which needs a clean tree:
 
@@ -635,6 +795,17 @@ TEST_HOST=wasi-wasm32 npm test
 `.clang-format`. CI also builds a debug Linux addon and Bare with AddressSanitizer
 and runs the tests under LeakSanitizer, with `test/leaks.txt` suppressing leaks
 known in the JavaScript engine.
+
+`npm run bench` times every operation on fixed documents and prints the median
+of seven rounds for each. `--lib <dir>` times another build of the library
+against the same documents, `--filter <regexp>` picks operations, `--rounds <n>`
+sets the number of rounds and `--out <file>` writes the timings as JSON. The
+documents are generated on the first run and kept in `bench/fixtures/`.
+`bare bench/compare.js <dir>` prints a table from the `base-*.json` and
+`new-*.json` timings in a directory. The Benchmark workflow does both on Linux,
+macOS and Windows against a published version: start it by hand from the
+Actions tab. It reports the table in each job's summary and never fails on the
+numbers.
 
 `.github/actions/pdfium` runs these steps in CI. `test/render.js` compares renders
 against the expected PNGs from PDFium's own pixel tests, byte for byte.
