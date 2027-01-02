@@ -26,14 +26,16 @@
 #if defined(__wasm__)
 // A WebAssembly addon has neither an event loop nor threads, so the work that
 // goes to the libuv thread pool elsewhere runs on the calling thread instead.
-typedef struct uv_work_s uv_work_t;
+typedef struct {
+  void *data;
+} uv_work_t;
 
 typedef void (*uv_work_cb)(uv_work_t *req);
 typedef void (*uv_after_work_cb)(uv_work_t *req, int status);
 
-struct uv_work_s {
-  void *data;
-};
+// std::set_new_handler
+void *
+bare_pdfium__set_new_handler(void (*handler)(void)) __asm__("_ZSt15set_new_handlerPFvvE");
 #else
 #include <uv.h>
 #endif
@@ -801,6 +803,7 @@ bare_pdfium__page_text(bare_pdfium_doc_t *handle, int page_index, bool clip, uns
     int count = FPDFText_GetBoundedText(text_page, box.left, box.top, box.right, box.bottom, NULL, 0);
     if (count > 0) {
       *text = malloc((size_t) (count + 1) * sizeof(unsigned short));
+      if (*text == NULL) return BARE_PDFIUM_E_MEMORY;
       int written = FPDFText_GetBoundedText(text_page, box.left, box.top, box.right, box.bottom, *text, count + 1);
       *units = written > count ? (size_t) count : (size_t) (written > 0 ? written : 0);
       for (size_t i = 0; i < *units; i++) {
@@ -811,6 +814,7 @@ bare_pdfium__page_text(bare_pdfium_doc_t *handle, int page_index, bool clip, uns
     int char_count = FPDFText_CountChars(text_page);
     if (char_count > 0) {
       *text = malloc((size_t) (char_count + 1) * sizeof(unsigned short));
+      if (*text == NULL) return BARE_PDFIUM_E_MEMORY;
       int written = FPDFText_GetText(text_page, 0, char_count, *text);
       *units = written > 0 ? (size_t) (written - 1) : 0;
     }
@@ -902,8 +906,9 @@ bare_pdfium_open(js_env_t *env, js_callback_info_t *info) {
 
   uint8_t *pdf;
   size_t len;
+  // WebAssembly gets a copy of the bytes, which may not fit its memory
   err = js_get_typedarray_info(env, argv[0], NULL, (void **) &pdf, &len, NULL, NULL);
-  assert(err == 0);
+  if (err < 0) return NULL;
 
   // an empty string means no password
   char password[256];
@@ -4592,7 +4597,10 @@ static js_value_t *
 bare_pdfium_exports(js_env_t *env, js_value_t *exports) {
   int err;
 
-#if !defined(__wasm__)
+#if defined(__wasm__)
+  // PDFium is built without exceptions, so a failed allocation must not throw through it
+  bare_pdfium__set_new_handler(abort);
+#else
   uv_once(&bare_pdfium_exit_once, bare_pdfium__on_exit);
 #endif
 

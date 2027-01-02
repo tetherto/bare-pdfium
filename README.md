@@ -312,12 +312,15 @@ The API is the same, except that:
   pool: the async variants still return promises, but block while they run, and
   a `signal` stops only renders that have not started yet.
 - `openFile` reads only from the directories a WASI provider preopens, given as
-  the `wasi` import attribute.
+  the `wasi` import attribute (see [`bare-wasi`](https://github.com/holepunchto/bare-wasi)).
 - Encrypting (`encrypt`, and the `encrypt` option of `save` and `compose`)
   throws `ENCRYPT`, as `bare-crypto` has no `wasi-wasm32` build.
-- Linear memory stops at 1 GiB.
+- Linear memory stops at 1 GiB. If PDFium itself runs out of it, the addon stops
+  and every later call throws.
 
-`bare-png`, which `compose` uses, is loaded as WebAssembly along with it.
+`bare-png`, which `compose` and `preview` use, is loaded as WebAssembly along
+with it. Bare loads a package for one host only, so import `bare-png` with the
+same `host` if you use it too.
 
 ### One-shot helpers
 

@@ -1414,6 +1414,15 @@ function rejection(fn) {
   return null
 }
 
+test('encrypting throws ENCRYPT as WebAssembly', { skip: !wasm }, (t) => {
+  const encrypt = { password: 'pw' }
+  const doc = addon.open(textPdf())
+  t.is(rejection(() => addon.encrypt(textPdf(), 'pw')).code, 'ENCRYPT')
+  t.is(rejection(() => doc.save({ encrypt })).code, 'ENCRYPT')
+  t.is(rejection(() => addon.compose('Secret', { encrypt })).code, 'ENCRYPT')
+  doc.close()
+})
+
 test('encrypt locks a PDF behind a password', { skip: wasm }, (t) => {
   const locked = addon.encrypt(twoPageTextPdf(), 'open sesame')
   t.is(rejection(() => addon.open(locked)).code, 'PASSWORD', 'needs the password')
