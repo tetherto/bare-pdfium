@@ -2,8 +2,7 @@ const test = require('brittle')
 const fs = require('bare-fs')
 const os = require('bare-os')
 const crypto = require('bare-crypto')
-const png = require('bare-png')
-const addon = require('.')
+const { pdfium: addon, png, wasm } = require('./test/host')
 
 // Assemble a PDF from object bodies with a correct xref, so no binary fixture
 // has to be checked in. Latin1 keeps every byte 1:1 for the offset math.
@@ -485,14 +484,21 @@ test('renderAsync rejects with ABORTED when its signal aborts', async (t) => {
   t.is(err.code, 'ABORTED', 'a queued render is skipped')
   t.is(err.cause.message, 'scrolled away', 'the reason is kept as the cause')
 
+  await t.exception.all(doc.renderAsync(0, { signal: {} }), /AbortSignal/)
+  doc.close()
+})
+
+// WebAssembly renders on the calling thread, so the signal can't fire mid-render.
+test('renderAsync stops a running render when its signal aborts', { skip: wasm }, async (t) => {
+  const { AbortController } = require('bare-abort-controller')
+  const doc = busyDoc()
+
   const running = new AbortController()
   const started = Date.now()
   const pending = doc.renderAsync(0, { scale: 4, signal: running.signal })
   setTimeout(() => running.abort(), 5)
   const stopped = await pending.catch((e) => e)
   t.is(stopped.code, 'ABORTED', `a running render stops (after ${Date.now() - started} ms)`)
-
-  await t.exception.all(doc.renderAsync(0, { signal: {} }), /AbortSignal/)
   doc.close()
 })
 
@@ -592,6 +598,7 @@ test('one-shot preview opens, previews and closes', async (t) => {
   t.alike(addon.preview(pdf, 0, { height: 100 }), expected)
   t.alike(await addon.previewAsync(pdf, 0, { height: 100 }), expected)
 
+  if (wasm) return
   const locked = addon.encrypt(pdf, 'pw')
   t.alike(addon.preview(locked, 0, { height: 100, password: 'pw' }), expected)
   t.is(
@@ -1407,7 +1414,16 @@ function rejection(fn) {
   return null
 }
 
-test('encrypt locks a PDF behind a password', (t) => {
+test('encrypting throws ENCRYPT as WebAssembly', { skip: !wasm }, (t) => {
+  const encrypt = { password: 'pw' }
+  const doc = addon.open(textPdf())
+  t.is(rejection(() => addon.encrypt(textPdf(), 'pw')).code, 'ENCRYPT')
+  t.is(rejection(() => doc.save({ encrypt })).code, 'ENCRYPT')
+  t.is(rejection(() => addon.compose('Secret', { encrypt })).code, 'ENCRYPT')
+  doc.close()
+})
+
+test('encrypt locks a PDF behind a password', { skip: wasm }, (t) => {
   const locked = addon.encrypt(twoPageTextPdf(), 'open sesame')
   t.is(rejection(() => addon.open(locked)).code, 'PASSWORD', 'needs the password')
   t.is(
@@ -1419,19 +1435,19 @@ test('encrypt locks a PDF behind a password', (t) => {
   t.ok(texts[0].includes('Page One') && texts[1].includes('Page Two'), 'content survives')
 })
 
-test('encrypt keeps pages identical to the original', (t) => {
+test('encrypt keeps pages identical to the original', { skip: wasm }, (t) => {
   const original = addon.render(imagePdf(), 0, { scale: 1 }).data
   const locked = addon.render(addon.encrypt(imagePdf(), 'pw'), 0, { scale: 1, password: 'pw' }).data
   t.ok(Buffer.compare(original, locked) === 0)
 })
 
-test('the owner password also opens an encrypted PDF', (t) => {
+test('the owner password also opens an encrypted PDF', { skip: wasm }, (t) => {
   const locked = addon.encrypt(textPdf(), 'user', { ownerPassword: 'owner' })
   t.ok(pageTexts(locked, { password: 'owner' })[0].includes('Hello PDF'))
   t.ok(pageTexts(locked, { password: 'user' })[0].includes('Hello PDF'))
 })
 
-test('permissions are written into the encryption settings', (t) => {
+test('permissions are written into the encryption settings', { skip: wasm }, (t) => {
   const pFlag = (pdf) => Number(/\/P (-?\d+)/.exec(pdf.toString('latin1'))[1])
   t.is(pFlag(addon.encrypt(textPdf(), 'pw')), -4, 'everything allowed by default')
   t.is(
@@ -1451,12 +1467,12 @@ test('permissions are written into the encryption settings', (t) => {
   )
 })
 
-test('encrypt then decrypt gives back an open PDF', (t) => {
+test('encrypt then decrypt gives back an open PDF', { skip: wasm }, (t) => {
   const open = addon.decrypt(addon.encrypt(textPdf(), 'pw'), 'pw')
   t.ok(pageTexts(open)[0].includes('Hello PDF'))
 })
 
-test('save can re-encrypt a PDF under a new password', (t) => {
+test('save can re-encrypt a PDF under a new password', { skip: wasm }, (t) => {
   const doc = addon.open(addon.encrypt(textPdf(), 'old'), { password: 'old' })
   const relocked = doc.save({ encrypt: { password: 'new' } })
   doc.close()
@@ -1464,7 +1480,7 @@ test('save can re-encrypt a PDF under a new password', (t) => {
   t.ok(pageTexts(relocked, { password: 'new' })[0].includes('Hello PDF'))
 })
 
-test('encrypt applies after other edits and keeps form fields', (t) => {
+test('encrypt applies after other edits and keeps form fields', { skip: wasm }, (t) => {
   const doc = addon.open(formPdf())
   doc.fillFields({ name: 'Ada Lovelace', agree: true })
   doc.watermark('DRAFT')
@@ -1479,12 +1495,12 @@ test('encrypt applies after other edits and keeps form fields', (t) => {
   t.ok(pageTexts(locked, { password: 'pw' })[0].includes('DRAFT'))
 })
 
-test('encrypt handles a PDF packed into object streams', (t) => {
+test('encrypt handles a PDF packed into object streams', { skip: wasm }, (t) => {
   const locked = addon.encrypt(objectStreamPdf(), 'pw')
   t.ok(pageTexts(locked, { password: 'pw' })[0].includes('Packed'))
 })
 
-test('encryptAsync and saveAsync with encrypt match the sync forms', async (t) => {
+test('encryptAsync and saveAsync with encrypt match the sync forms', { skip: wasm }, async (t) => {
   const one = await addon.encryptAsync(twoPageTextPdf(), 'pw', { ownerPassword: 'owner' })
   t.ok(pageTexts(one, { password: 'owner' })[1].includes('Page Two'))
   const doc = addon.open(textPdf())
@@ -1494,7 +1510,7 @@ test('encryptAsync and saveAsync with encrypt match the sync forms', async (t) =
   t.ok(pageTexts(two, { password: 'pw' })[0].includes('Hello PDF'))
 })
 
-test('encrypt validates its options', (t) => {
+test('encrypt validates its options', { skip: wasm }, (t) => {
   t.exception.all(() => addon.encrypt(textPdf(), 42), /password must be a string/)
   t.exception.all(() => addon.encrypt(textPdf(), ''), /empty password needs an ownerPassword/)
   t.exception.all(
@@ -1599,7 +1615,7 @@ test('argument and form errors carry a code', (t) => {
   )
   t.is(
     codeOf(() => addon.encrypt(textPdf(), 42)),
-    'INVALID_ARGUMENT'
+    wasm ? 'ENCRYPT' : 'INVALID_ARGUMENT'
   )
   const closed = addon.open(textPdf())
   closed.close()

@@ -1,5 +1,5 @@
 #include <assert.h>
-#include <bare.h>
+#include <bare/module.h>
 #include <fpdf_annot.h>
 #include <fpdf_doc.h>
 #include <fpdf_edit.h>
@@ -22,7 +22,24 @@
 #include <string.h>
 #include <unicode/uclean.h>
 #include <utf.h>
+
+#if defined(__wasm__)
+// A WebAssembly addon has neither an event loop nor threads, so the work that
+// goes to the libuv thread pool elsewhere runs on the calling thread instead.
+typedef struct {
+  void *data;
+} uv_work_t;
+
+typedef void (*uv_work_cb)(uv_work_t *req);
+typedef void (*uv_after_work_cb)(uv_work_t *req, int status);
+
+// std::set_new_handler
+void *
+bare_pdfium__set_new_handler(void (*handler)(void)) __asm__("_ZSt15set_new_handlerPFvvE");
+#else
 #include <uv.h>
+#endif
+
 #include <zlib.h>
 
 #if defined(__APPLE__)
@@ -43,9 +60,11 @@ static size_t bare_pdfium_envs = 0;
 
 static size_t bare_pdfium_documents = 0;
 
+#if !defined(__wasm__)
 static uv_once_t bare_pdfium_lock_once = UV_ONCE_INIT;
 static uv_once_t bare_pdfium_exit_once = UV_ONCE_INIT;
 static uv_mutex_t bare_pdfium_lock_mutex;
+#endif
 
 // Rendering a page at an absurd scale would allocate gigabytes; cap each side.
 static const int BARE_PDFIUM_MAX_DIM = 20000;
@@ -211,24 +230,31 @@ typedef struct {
   bare_pdfium_raster_t raster;
 } bare_pdfium_job_t;
 
+#if !defined(__wasm__)
 static void
 bare_pdfium__init_lock(void) {
   int err = uv_mutex_init(&bare_pdfium_lock_mutex);
   assert(err == 0);
 }
+#endif
 
 // Never call into JS while holding the lock: any allocation can run a GC whose finalizers take it.
 static void
 bare_pdfium__lock(void) {
+#if !defined(__wasm__)
   uv_once(&bare_pdfium_lock_once, bare_pdfium__init_lock);
   uv_mutex_lock(&bare_pdfium_lock_mutex);
+#endif
 }
 
 static void
 bare_pdfium__unlock(void) {
+#if !defined(__wasm__)
   uv_mutex_unlock(&bare_pdfium_lock_mutex);
+#endif
 }
 
+#if !defined(__wasm__)
 // HarfBuzz asks ICU for its normalizer when it cuts a font to its glyphs, and keeps the pointer, so
 // ICU is cleaned up only at exit, after HarfBuzz's own exit handler, which was registered later
 static void
@@ -240,6 +266,7 @@ static void
 bare_pdfium__on_exit(void) {
   atexit(bare_pdfium__icu_cleanup);
 }
+#endif
 
 static void
 bare_pdfium__ensure_init(void) {
@@ -257,8 +284,27 @@ bare_pdfium__maybe_destroy(void) {
 
 static bool
 bare_pdfium__trylock(void) {
+#if defined(__wasm__)
+  return true;
+#else
   uv_once(&bare_pdfium_lock_once, bare_pdfium__init_lock);
   return uv_mutex_trylock(&bare_pdfium_lock_mutex) == 0;
+#endif
+}
+
+static int
+bare_pdfium__queue_work(js_env_t *env, uv_work_t *req, uv_work_cb work, uv_after_work_cb done) {
+#if defined(__wasm__)
+  work(req);
+  done(req, 0);
+  return 0;
+#else
+  uv_loop_t *loop;
+  int err = js_get_env_loop(env, &loop);
+  if (err < 0) return err;
+
+  return uv_queue_work(loop, req, work, done);
+#endif
 }
 
 static void
@@ -401,18 +447,22 @@ bare_pdfium__settle_teardown(bare_pdfium_doc_t *handle) {
     bare_pdfium__release_files(handle);
   }
 
+#if !defined(__wasm__)
   js_deferred_teardown_t *teardown = handle->teardown;
   handle->teardown = NULL;
   int err = js_finish_deferred_teardown_callback(teardown);
   assert(err == 0);
+#endif
 }
 
+#if !defined(__wasm__)
 static void
 bare_pdfium__on_teardown(js_deferred_teardown_t *teardown, void *data) {
   bare_pdfium_doc_t *handle = (bare_pdfium_doc_t *) data;
   handle->exiting = true;
   bare_pdfium__settle_teardown(handle);
 }
+#endif
 
 typedef struct {
   uv_work_t req;
@@ -440,11 +490,13 @@ bare_pdfium__on_doc_finalize(js_env_t *env, void *data, void *finalize_hint) {
   int err;
   bare_pdfium_doc_t *handle = (bare_pdfium_doc_t *) data;
 
+#if !defined(__wasm__)
   if (handle->teardown) {
     err = js_finish_deferred_teardown_callback(handle->teardown);
     assert(err == 0);
     handle->teardown = NULL;
   }
+#endif
 
   if (handle->doc == NULL && handle->font_count == 0 && handle->image_count == 0) {
     bare_pdfium__release_files(handle);
@@ -460,14 +512,10 @@ bare_pdfium__on_doc_finalize(js_env_t *env, void *data, void *finalize_hint) {
     return;
   }
 
-  uv_loop_t *loop;
-  err = js_get_env_loop(env, &loop);
-  assert(err == 0);
-
   bare_pdfium_release_t *release = malloc(sizeof(bare_pdfium_release_t));
   release->req.data = release;
   release->handle = handle;
-  err = uv_queue_work(loop, &release->req, bare_pdfium__release_work, bare_pdfium__release_done);
+  err = bare_pdfium__queue_work(env, &release->req, bare_pdfium__release_work, bare_pdfium__release_done);
   assert(err == 0);
 }
 
@@ -475,8 +523,10 @@ static js_value_t *
 bare_pdfium__wrap_doc(js_env_t *env, bare_pdfium_doc_t *handle) {
   int err;
   handle->env = env;
+#if !defined(__wasm__)
   err = js_add_deferred_teardown_callback(env, bare_pdfium__on_teardown, handle, &handle->teardown);
   assert(err == 0);
+#endif
   js_value_t *external;
   err = js_create_external(env, handle, bare_pdfium__on_doc_finalize, NULL, &external);
   assert(err == 0);
@@ -753,6 +803,7 @@ bare_pdfium__page_text(bare_pdfium_doc_t *handle, int page_index, bool clip, uns
     int count = FPDFText_GetBoundedText(text_page, box.left, box.top, box.right, box.bottom, NULL, 0);
     if (count > 0) {
       *text = malloc((size_t) (count + 1) * sizeof(unsigned short));
+      if (*text == NULL) return BARE_PDFIUM_E_MEMORY;
       int written = FPDFText_GetBoundedText(text_page, box.left, box.top, box.right, box.bottom, *text, count + 1);
       *units = written > count ? (size_t) count : (size_t) (written > 0 ? written : 0);
       for (size_t i = 0; i < *units; i++) {
@@ -763,6 +814,7 @@ bare_pdfium__page_text(bare_pdfium_doc_t *handle, int page_index, bool clip, uns
     int char_count = FPDFText_CountChars(text_page);
     if (char_count > 0) {
       *text = malloc((size_t) (char_count + 1) * sizeof(unsigned short));
+      if (*text == NULL) return BARE_PDFIUM_E_MEMORY;
       int written = FPDFText_GetText(text_page, 0, char_count, *text);
       *units = written > 0 ? (size_t) (written - 1) : 0;
     }
@@ -854,8 +906,9 @@ bare_pdfium_open(js_env_t *env, js_callback_info_t *info) {
 
   uint8_t *pdf;
   size_t len;
+  // WebAssembly gets a copy of the bytes, which may not fit its memory
   err = js_get_typedarray_info(env, argv[0], NULL, (void **) &pdf, &len, NULL, NULL);
-  assert(err == 0);
+  if (err < 0) return NULL;
 
   // an empty string means no password
   char password[256];
@@ -1589,11 +1642,7 @@ bare_pdfium_extract_text_async(js_env_t *env, js_callback_info_t *info) {
   err = js_get_value_bool(env, argv[2], &job->clip);
   assert(err == 0);
 
-  uv_loop_t *loop;
-  err = js_get_env_loop(env, &loop);
-  assert(err == 0);
-
-  err = uv_queue_work(loop, &job->req, bare_pdfium__text_work, bare_pdfium__text_done);
+  err = bare_pdfium__queue_work(env, &job->req, bare_pdfium__text_work, bare_pdfium__text_done);
   assert(err == 0);
 
   return promise;
@@ -1665,11 +1714,7 @@ bare_pdfium_render_async(js_env_t *env, js_callback_info_t *info) {
     assert(err == 0);
   }
 
-  uv_loop_t *loop;
-  err = js_get_env_loop(env, &loop);
-  assert(err == 0);
-
-  err = uv_queue_work(loop, &job->req, bare_pdfium__render_work, bare_pdfium__render_done);
+  err = bare_pdfium__queue_work(env, &job->req, bare_pdfium__render_work, bare_pdfium__render_done);
   assert(err == 0);
 
   return promise;
@@ -2709,11 +2754,7 @@ bare_pdfium__edit(js_env_t *env, js_callback_info_t *info, bare_pdfium_edit_setu
   err = js_create_promise(env, &job->deferred, &promise);
   assert(err == 0);
 
-  uv_loop_t *loop;
-  err = js_get_env_loop(env, &loop);
-  assert(err == 0);
-
-  err = uv_queue_work(loop, &job->req, bare_pdfium__edit_work, bare_pdfium__edit_done);
+  err = bare_pdfium__queue_work(env, &job->req, bare_pdfium__edit_work, bare_pdfium__edit_done);
   assert(err == 0);
 
   return promise;
@@ -3260,6 +3301,7 @@ bare_pdfium_font_metrics(js_env_t *env, js_callback_info_t *info) {
   return NULL;
 }
 
+#if !defined(__wasm__)
 static void
 bare_pdfium__on_env_teardown(void *data) {
   bare_pdfium__lock();
@@ -3267,6 +3309,7 @@ bare_pdfium__on_env_teardown(void *data) {
   bare_pdfium__maybe_destroy();
   bare_pdfium__unlock();
 }
+#endif
 
 static js_value_t *
 bare_pdfium__string_or_null(js_env_t *env, bare_pdfium_string_t string) {
@@ -3908,11 +3951,7 @@ bare_pdfium_char_boxes_async(js_env_t *env, js_callback_info_t *info) {
   bare_pdfium_job_t *job;
   js_value_t *promise = bare_pdfium__queue_job(env, argv[0], page_index, &job);
 
-  uv_loop_t *loop;
-  err = js_get_env_loop(env, &loop);
-  assert(err == 0);
-
-  err = uv_queue_work(loop, &job->req, bare_pdfium__boxes_work, bare_pdfium__boxes_done);
+  err = bare_pdfium__queue_work(env, &job->req, bare_pdfium__boxes_work, bare_pdfium__boxes_done);
   assert(err == 0);
 
   return promise;
@@ -4221,6 +4260,9 @@ bare_pdfium_decode_pngs(js_env_t *env, js_callback_info_t *info) {
     bare_pdfium__unlock();
 
     bare_pdfium_png_batch_t batch = {items, count, 0};
+#if defined(__wasm__)
+    bare_pdfium__png_work(&batch);
+#else
     size_t helpers = uv_available_parallelism() / 2;
     if (helpers > BARE_PDFIUM_PNG_MAX_THREADS) helpers = BARE_PDFIUM_PNG_MAX_THREADS;
     if (helpers > chosen) helpers = chosen;
@@ -4234,6 +4276,7 @@ bare_pdfium_decode_pngs(js_env_t *env, js_callback_info_t *info) {
     bare_pdfium__png_work(&batch);
     for (size_t i = 0; i < started; i++)
       uv_thread_join(&threads[i]);
+#endif
   }
 
   for (uint32_t i = 0; i < count; i++) {
@@ -4554,14 +4597,21 @@ static js_value_t *
 bare_pdfium_exports(js_env_t *env, js_value_t *exports) {
   int err;
 
+#if defined(__wasm__)
+  // PDFium is built without exceptions, so a failed allocation must not throw through it
+  bare_pdfium__set_new_handler(abort);
+#else
   uv_once(&bare_pdfium_exit_once, bare_pdfium__on_exit);
+#endif
 
   bare_pdfium__lock();
   bare_pdfium_envs++;
   bare_pdfium__unlock();
 
+#if !defined(__wasm__)
   err = js_add_teardown_callback(env, bare_pdfium__on_env_teardown, NULL);
   assert(err == 0);
+#endif
 
 #define V(name, fn) \
   { \

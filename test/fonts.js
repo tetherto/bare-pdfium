@@ -1,7 +1,7 @@
 const test = require('brittle')
 const fs = require('bare-fs')
 const path = require('bare-path')
-const pdfium = require('..')
+const { pdfium } = require('./host')
 
 // draws 这是第一二句行。 and a space, with 一 and 二 shared with their Kangxi radicals
 const NOTO = fs.readFileSync(

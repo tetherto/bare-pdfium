@@ -33,6 +33,10 @@ jobs:
           - os: windows-latest
             platform: win32
             arch: x64
+          - os: ubuntu-latest
+            platform: wasi
+            arch: wasm32
+            host: wasi-wasm32
     runs-on: ${{ matrix.os }}
     name: Test / ${{ matrix.platform }}
     steps:
@@ -47,7 +51,10 @@ jobs:
           platform: ${{ matrix.platform }}
           arch: ${{ matrix.arch }}
           flags: ${{ steps.pdfium.outputs.flags }}
+          wasi: ${{ matrix.platform == 'wasi' }}
       - run: npm test
+        env:
+          TEST_HOST: ${{ matrix.host }}
   sanitize:
     runs-on: ubuntu-latest
     name: Sanitize / linux

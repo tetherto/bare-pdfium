@@ -1,8 +1,7 @@
 const test = require('brittle')
 const fs = require('bare-fs')
-const png = require('bare-png')
 const path = require('bare-path')
-const pdfium = require('..')
+const { pdfium, png } = require('./host')
 
 const TRUCK = '\u{1F69A}'
 const MAN = '\u{1F468}'
